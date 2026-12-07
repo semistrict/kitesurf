@@ -1,0 +1,2643 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 10 Dec 2026 17:01:26 +0000
+Subject: [PATCH] Fast-path initial-parse append, ElementData::new, O(1) dense
+ handles, LazyIdMap, and wasm32 Pool
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/document.rs                   |  93 +++-
+ src/lib.rs                        |   4 +-
+ src/mutator.rs                    | 764 ++++++++++++++++++++++++------
+ src/node/attributes.rs            |  30 +-
+ src/node/child_list.rs            |  61 ++-
+ src/node/element.rs               | 251 +++++++++-
+ src/node/mod.rs                   |   2 +-
+ src/node/node.rs                  |  44 +-
+ src/node/shared_str.rs            |   9 +-
+ src/node/stylo_data.rs            |  16 +
+ src/pool.rs                       | 241 +++++++---
+ src/query_selector.rs             | 216 ++++++---
+ src/stylo/presentational_hints.rs |   6 +
+ src/tree.rs                       | 102 +++-
+ 14 files changed, 1465 insertions(+), 374 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index d379b5d..4950867 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -752,13 +752,8 @@ pub struct BaseDocument {
+     /// Whether there are subdocuments that are animating (so we should re-render every frame)
+     pub(crate) subdoc_is_animating: bool,
+
+-    /// Compact slot-indexed map of id attribute values to the first node added with that id.
+-    /// Reads each key from the indexed node's `id` attribute instead of interning every DOM id.
+-    pub(crate) nodes_to_id: crate::query_selector::IdIndex,
+-    /// The later nodes sharing an id with a `nodes_to_id` entry, in the order they were added.
+-    /// Duplicate ids are rare, so they stay out of the main map's buckets; with any present,
+-    /// `get_element_by_id` returns the first of them all in tree order.
+-    pub(crate) id_duplicates: HashMap<Box<str>, Vec<NodeId>>,
++    /// Lazily-materialized document ID index (`getElementById`).
++    pub(crate) id_map: std::cell::RefCell<crate::query_selector::LazyIdMap>,
+     /// Map of `<style>` and `<link>` node IDs to their associated stylesheet
+     // Value carries the registration scope (None = document stylist,
+     // Some(id) = that shadow root) so removal targets the right set:
+@@ -1087,7 +1082,7 @@ impl BaseDocument {
+                 rebuilt: inline_rebuilt.clone(),
+             },
+         ));
+-        let nodes_to_id = crate::query_selector::IdIndex::default();
++        let id_map = std::cell::RefCell::new(crate::query_selector::LazyIdMap::default());
+
+         let base_url = config
+             .base_url
+@@ -1121,8 +1116,7 @@ impl BaseDocument {
+             quirks_mode,
+             animations: DocumentAnimationSet::default(),
+             snapshots,
+-            nodes_to_id,
+-            id_duplicates: HashMap::new(),
++            id_map,
+             viewport,
+             media_type,
+             pending_device_changes: DeviceChanges::empty(),
+@@ -1989,6 +1983,7 @@ impl BaseDocument {
+             || b.slow_clone_contain().contains(Contain::PAINT)
+     }
+
++    #[inline]
+     pub fn create_node(&mut self, node_data: NodeData) -> NodeId {
+         let tree_ptr = self.nodes.as_mut() as *mut NodeTree;
+
+@@ -2571,6 +2566,25 @@ impl BaseDocument {
+         self.has_changes = false;
+     }
+
++    #[inline(always)]
++    pub(crate) fn create_connected_node(
++        &mut self,
++        parent_slot: u32,
++        in_doc: bool,
++        data: NodeData,
++    ) -> NodeId {
++        debug_assert!(
++            parent_slot != 0 && parent_slot <= crate::node::SLOT_INDEX_MASK,
++            "invalid node link slot {parent_slot}"
++        );
++        let tree = std::ptr::from_mut(&mut *self.nodes);
++        let id = self
++            .nodes
++            .insert_with_key(|id| Node::new_connected(tree, id, parent_slot, in_doc, data));
++        self.has_changes = true;
++        id
++    }
++
+     pub fn create_text_node(&mut self, text: &str) -> NodeId {
+         let data = NodeData::Text(TextNodeData::new(text));
+         self.create_node(data)
+@@ -3359,6 +3373,7 @@ impl BaseDocument {
+     }
+
+     /// Whether text nodes directly inside `parent_id` are never rendered as document text.
++    #[inline]
+     pub(crate) fn is_non_rendered_text_parent(&self, parent_id: NodeId) -> bool {
+         self.nodes[parent_id].element_data().is_some_and(|el| {
+             matches!(
+@@ -3417,23 +3432,47 @@ impl BaseDocument {
+         self.last_pseudo_scan_epoch = self.style_traversal_epoch;
+     }
+
+-    /// Record text creation or a text write, indexing connected text.
+-    pub(crate) fn note_text_codepoints(&mut self, text: &str, in_document: bool) {
++    /// Record text creation or a text write, indexing connected text. Returns `true` when `text`
++    /// is verified ASCII (so callers can skip non-ASCII-only checks).
++    pub(crate) fn note_text_codepoints(&mut self, text: &str, in_document: bool) -> bool {
++        self.note_text_codepoints_hint(text, in_document, false)
++    }
++
++    #[inline]
++    pub(crate) fn note_text_codepoints_hint(
++        &mut self,
++        text: &str,
++        in_document: bool,
++        known_ascii: bool,
++    ) -> bool {
+         if in_document {
+-            self.note_document_codepoints(text);
++            self.font_scan_needed = true;
++            note_connected_text_codepoints_hint(
++                &mut self.used_codepoints,
++                &mut self.non_latin_text_writes,
++                text,
++                known_ascii,
++            )
++        } else if known_ascii {
++            true
+         } else {
+-            note_non_latin_text_write(&mut self.non_latin_text_writes, text);
++            let ascii = text.is_ascii();
++            if !ascii {
++                note_non_latin_text_write(&mut self.non_latin_text_writes, text);
++            }
++            ascii
+         }
+     }
+
+-    /// Fold connected text into the range index and advance the script-text probe.
+-    pub(crate) fn note_document_codepoints(&mut self, text: &str) {
++    /// Fold connected text into the range index and advance the script-text probe. Returns `true`
++    /// when `text` is pure ASCII.
++    pub(crate) fn note_document_codepoints(&mut self, text: &str) -> bool {
+         self.font_scan_needed = true;
+         note_connected_text_codepoints(
+             &mut self.used_codepoints,
+             &mut self.non_latin_text_writes,
+             text,
+-        );
++        )
+     }
+
+     /// See `non_latin_text_writes`.
+@@ -7695,21 +7734,32 @@ fn set_ascii_codepoint_bits(lo: &mut u64, hi: &mut u64, bytes: &[u8]) {
+     *hi = w1;
+ }
+
++#[inline(always)]
+ pub(crate) fn note_connected_text_codepoints(
+     used_codepoints: &mut Vec<u64>,
+     non_latin_text_writes: &mut u32,
+     text: &str,
+-) {
+-    if text.is_ascii() {
++) -> bool {
++    note_connected_text_codepoints_hint(used_codepoints, non_latin_text_writes, text, false)
++}
++
++#[inline(always)]
++pub(crate) fn note_connected_text_codepoints_hint(
++    used_codepoints: &mut Vec<u64>,
++    non_latin_text_writes: &mut u32,
++    text: &str,
++    known_ascii: bool,
++) -> bool {
++    if known_ascii || text.is_ascii() {
+         if let [lo, hi, ..] = used_codepoints.as_mut_slice() {
+             set_ascii_codepoint_bits(lo, hi, text.as_bytes());
+         }
+-        return;
++        return true;
+     }
+
+     if used_codepoints.is_empty() {
+         note_non_latin_text_write(non_latin_text_writes, text);
+-        return;
++        return false;
+     }
+
+     let mut saw_non_latin = false;
+@@ -7723,6 +7773,7 @@ pub(crate) fn note_connected_text_codepoints(
+     if saw_non_latin {
+         *non_latin_text_writes = non_latin_text_writes.wrapping_add(1);
+     }
++    false
+ }
+
+ /// Set the bit for every codepoint in `text`.
+diff --git a/src/lib.rs b/src/lib.rs
+index d640557..d99c108 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -106,7 +106,9 @@ pub use markup5ever::{
+     namespace_prefix, namespace_url, ns,
+ };
+ pub use mutator::DocumentMutator;
+-pub use node::{Attribute, DocumentData, ElementData, Node, NodeData, SharedStr, TextNodeData};
++pub use node::{
++    Attribute, DocumentData, ElementData, Node, NodeData, SharedStr, TextNodeData,
++};
+ pub use parley::FontContext;
+ pub use scrolling::{ScrollBehavior, ScrollLogicalPosition};
+ pub use stylo::UserAgentStylesheet;
+diff --git a/src/mutator.rs b/src/mutator.rs
+index 76f646e..6209445 100644
+--- a/src/mutator.rs
++++ b/src/mutator.rs
+@@ -8,7 +8,6 @@ use std::collections::HashSet;
+ use std::mem;
+ use std::ops::{Deref, DerefMut, Range};
+
+-use crate::document::note_connected_text_codepoints;
+ use crate::layout::damage::{ALL_DAMAGE, CONSTRUCT_BOX, ONLY_RELAYOUT};
+ use crate::net::{ImageHandler, ResourceHandler, StylesheetHandler};
+ use crate::node::{
+@@ -33,6 +32,71 @@ use thin_vec::ThinVec;
+
+ const TEMPLATE_CONTENTS_FRAGMENT_NAME: &str = "#document-fragment";
+
++/// Cached `LocalName` for `#document-fragment` so `classify_parent` compares a single `u64`
++/// atom word instead of calling `Atom::deref()` on every non-special HTML element.
++static TEMPLATE_CONTENTS_LOCAL: std::sync::LazyLock<LocalName> =
++    std::sync::LazyLock::new(|| LocalName::from(TEMPLATE_CONTENTS_FRAGMENT_NAME));
++
++#[derive(Copy, Clone, PartialEq, Eq)]
++enum ParentSpecial {
++    None,
++    Title,
++    Style,
++}
++
++#[derive(Copy, Clone)]
++struct ParentInfo {
++    is_element: bool,
++    is_template: bool,
++    is_non_rendered: bool,
++    special: ParentSpecial,
++}
++
++/// Classifies a parent node for child-insertion fast paths.
++#[inline(always)]
++fn classify_parent(parent: &Node) -> ParentInfo {
++    match &parent.data {
++        NodeData::Element(el) => match el.name.local {
++            local_name!("title") => ParentInfo {
++                is_element: true,
++                is_template: false,
++                is_non_rendered: true,
++                special: ParentSpecial::Title,
++            },
++            local_name!("style") => ParentInfo {
++                is_element: true,
++                is_template: false,
++                is_non_rendered: true,
++                special: ParentSpecial::Style,
++            },
++            local_name!("script") | local_name!("noscript") => ParentInfo {
++                is_element: true,
++                is_template: false,
++                is_non_rendered: true,
++                special: ParentSpecial::None,
++            },
++            local_name!("template") => ParentInfo {
++                is_element: true,
++                is_template: *el.namespace() == ns!(html),
++                is_non_rendered: false,
++                special: ParentSpecial::None,
++            },
++            ref tag => ParentInfo {
++                is_element: true,
++                is_template: *tag == *TEMPLATE_CONTENTS_LOCAL && *el.namespace() == ns!(html),
++                is_non_rendered: false,
++                special: ParentSpecial::None,
++            },
++        },
++        _ => ParentInfo {
++            is_element: false,
++            is_template: false,
++            is_non_rendered: false,
++            special: ParentSpecial::None,
++        },
++    }
++}
++
+ /// Gecko's `HasSlowSelectorNthAll`: the parent's children match an `:nth-*` selector.
+ const NTH_FLAGS: selectors::matching::ElementSelectorFlags =
+     selectors::matching::ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH
+@@ -42,20 +106,57 @@ const NTH_FLAGS: selectors::matching::ElementSelectorFlags =
+ /// slotting reshapes, or a direction that comes from content. Anything else goes through
+ /// `restyle_for_child_list_change`, which reads the parent's selector flags.
+ fn insertion_restyles_whole_parent(parent: &Node) -> bool {
+-    if !parent.is_element() || parent.is_slot_element() || parent.attached_shadow_root_id().is_some()
++    let NodeData::Element(ref data) = parent.data else {
++        return true;
++    };
++    if data.name.local == local_name!("slot")
++        || data.name.local == local_name!("bdi")
++        || data.shadow_root().is_some()
+     {
+         return true;
+     }
+-    // `dir=auto` and `<bdi>` take their direction from their descendants' text, and no selector
+-    // flag covers that.
+-    parent
+-        .element_data()
+-        .is_some_and(|data| data.name.local == local_name!("bdi"))
+-        || parent
++    // `dir=auto` takes its direction from descendants' text, and no selector flag covers that.
++    !data.attrs.is_empty()
++        && data
+             .attr(local_name!("dir"))
+             .is_some_and(|dir| dir.eq_ignore_ascii_case("auto"))
+ }
+
++/// Whether an element is an HTML `<template>` or the contents fragment one owns.
++#[inline]
++fn is_template_element(element: &ElementData) -> bool {
++    *element.namespace() == ns!(html)
++        && (element.name.local == local_name!("template")
++            || element.name.local == *TEMPLATE_CONTENTS_LOCAL)
++}
++
++/// Marks `parent` and its ancestors as having dirty descendants after a child insert.
++#[inline]
++fn mark_dirty_for_child_insert(parent: &mut Node) {
++    match parent.state_flags() {
++        Some(sf) => {
++            if !sf.swap_set_dirty_descendants() {
++                parent.mark_ancestors_dirty();
++            }
++        }
++        None => {
++            parent.set_dirty_descendants();
++            parent.mark_ancestors_dirty();
++        }
++    }
++}
++
++/// Whether `node_id` may be recorded in the document id map: ids inside a shadow tree stay out.
++#[inline]
++fn should_index_id(doc: &BaseDocument, node_id: NodeId) -> bool {
++    doc.shadow_roots.is_empty() || doc.nodes[node_id].containing_shadow_root_id().is_none()
++}
++
++#[inline]
++fn is_template_node(node: &Node) -> bool {
++    node.element_data().is_some_and(is_template_element)
++}
++
+ /// Whether a `dir=auto` element or an undefined `<bdi>` takes its
+ /// direction from its descendants' text. An explicit ltr/rtl on a
+ /// `<bdi>` overrides its auto default.
+@@ -140,11 +241,7 @@ fn is_template_inert_context(doc: &BaseDocument, node_id: NodeId) -> bool {
+         let Some(node) = doc.get_node(id) else {
+             return false;
+         };
+-        let in_template_context = node.element_data().is_some_and(|element| {
+-            *element.namespace() == ns!(html)
+-                && (element.name.local == local_name!("template")
+-                    || &*element.name.local == TEMPLATE_CONTENTS_FRAGMENT_NAME)
+-        });
++        let in_template_context = node.element_data().is_some_and(is_template_element);
+         if in_template_context {
+             return true;
+         }
+@@ -318,23 +415,181 @@ impl DocumentMutator<'_> {
+         name: QualName,
+         attrs: impl Into<crate::node::Attributes>,
+     ) -> NodeId {
+-        let mut data = ElementData::new(name, attrs);
+-        // A parsed `<base>` above this element decides its style attribute's url()s.
+-        if data.attr(local_name!("style")).is_some() {
+-            self.doc.sync_base_url();
++        let (mut data, meta) = ElementData::new_with_parse_meta::<true>(name, attrs);
++        if meta.has_style() {
++            self.flush_fresh_element_style(&mut data);
+         }
+-        data.flush_style_attribute(self.doc.guard(), &self.doc.document_base_url.url_extra_data());
++        self.doc
++            .create_node(NodeData::Element(crate::node::ElementBox::new(data)))
++    }
+
+-        let id = self.doc.create_node(NodeData::Element(crate::node::ElementBox::new(data)));
+-        let node = self.doc.get_node_mut(id).unwrap();
++    /// Fused parser hot path: creates an element already connected to `parent_id` in one step,
++    /// avoiding a second `nodes` lookup, `last_created` handoff, and redundant `parent_id`/flag
++    /// writes during initial parsing.
++    #[cold]
++    #[inline(never)]
++    fn create_and_append_element_non_initial(
++        &mut self,
++        parent_id: NodeId,
++        name: QualName,
++        attrs: crate::node::Attributes,
++    ) -> NodeId {
++        let id = self.create_element(name, attrs);
++        self.append_children(parent_id, &[id]);
++        id
++    }
+
+-        // Initialise style data
+-        *node.stylo_element_data_mut().ensure_init_mut() = style::data::ElementData {
+-            damage: ALL_DAMAGE,
+-            ..Default::default()
+-        };
++    #[cold]
++    #[inline(never)]
++    fn flush_fresh_element_style(&mut self, data: &mut ElementData) {
++        self.doc.sync_base_url();
++        data.flush_style_attribute(
++            self.doc.guard(),
++            &self.doc.document_base_url.url_extra_data(),
++        );
++    }
+
+-        id
++    #[inline]
++    pub fn create_and_append_fresh_element(
++        &mut self,
++        parent_id: NodeId,
++        name: QualName,
++        attrs: crate::node::Attributes,
++    ) -> NodeId {
++        if self.doc.style_traversal_epoch != 0 {
++            return self.create_and_append_element_non_initial(parent_id, name, attrs);
++        }
++        let (mut data, meta) = ElementData::new_with_parse_meta::<true>(name, attrs);
++        let is_svg = *data.namespace() == ns!(svg) || data.name.local == local_name!("svg");
++        let is_target_candidate = meta.id_idx().is_some()
++            || (!self.target_dirty
++                && self.doc.url.fragment().is_some_and(|f| !f.is_empty())
++                && !data.attrs.is_empty()
++                && data.attr(local_name!("name")).is_some());
++        if meta.has_style() {
++            self.flush_fresh_element_style(&mut data);
++        }
++
++        let parent = &self.doc.nodes[parent_id];
++        if !parent.can_have_children() {
++            return self
++                .doc
++                .create_node(NodeData::Element(crate::node::ElementBox::new(data)));
++        }
++        let parent_slot = parent.flags.slot_index();
++        let parent_in_doc = parent.flags.is_in_document();
++        let parent_info = classify_parent(parent);
++        let new_parent_is_in_document = parent_in_doc && !parent_info.is_template;
++
++        let child_id = self.doc.create_connected_node(
++            parent_slot,
++            new_parent_is_in_document,
++            NodeData::Element(crate::node::ElementBox::new(data)),
++        );
++
++        self.link_initial_parse_child(
++            parent_slot,
++            child_id,
++            parent_info,
++            new_parent_is_in_document,
++        );
++        if new_parent_is_in_document {
++            if is_svg {
++                self.doc.has_svg_element = true;
++            }
++            if is_target_candidate {
++                self.target_dirty = true;
++            }
++            #[cfg(feature = "autofocus")]
++            if meta.has_autofocus() {
++                self.node_to_autofocus = Some(child_id);
++            }
++            if meta.is_special() {
++                self.process_added_subtree_inner(child_id, true);
++                self.flush_eager_if_any();
++            } else if let Some(idx) = meta.id_idx() {
++                if should_index_id(&self.doc, child_id) {
++                    self.doc.add_node_to_id_map_at(child_id, idx);
++                }
++            }
++        }
++        self.note_special_parent(parent_id, parent_info.special);
++        child_id
++    }
++
++    #[inline(always)]
++    fn note_special_parent(&mut self, parent_id: NodeId, special: ParentSpecial) {
++        match special {
++            ParentSpecial::None => {}
++            ParentSpecial::Title => self.title_node = Some(parent_id),
++            ParentSpecial::Style => {
++                self.style_nodes.insert(parent_id);
++                self.doc.style_text_epoch = self.doc.style_text_epoch.wrapping_add(1);
++            }
++        }
++    }
++
++    #[inline]
++    fn flush_eager_if_any(&mut self) {
++        if !self.eager_op_queue.is_empty() {
++            self.flush_eager_ops();
++        }
++    }
++
++    /// Links a freshly connected child onto `parent_id` during initial parsing, updating damage
++    /// and dirty flags and devtools records.
++    #[inline(always)]
++    fn link_initial_parse_child(
++        &mut self,
++        parent_slot: u32,
++        child_id: NodeId,
++        parent_info: ParentInfo,
++        new_parent_is_in_document: bool,
++    ) {
++        let child_slot = (child_id.as_u64() & u64::from(u32::MAX)) as u32;
++        let parent_id;
++        {
++            let Some(parent) = self.doc.nodes.get_slot_mut(parent_slot) else {
++                debug_assert!(false, "parent slot verified live");
++                return;
++            };
++            parent_id = parent.id();
++            parent.push_child_slot(child_slot);
++            if parent_info.is_element {
++                // Elements start with `DIRTY_DESCENDANTS | DAMAGED_DESCENDANTS` and neither bit is
++                // cleared until the first style pass (`style_traversal_epoch > 0`).
++                debug_assert!(parent.has_damaged_descendants());
++                debug_assert!(
++                    !new_parent_is_in_document
++                        || parent.state_flags().is_some_and(|sf| sf.dirty_descendants())
++                );
++            } else {
++                if !parent.has_damaged_descendants() {
++                    parent.insert_damage(ALL_DAMAGE);
++                }
++                if new_parent_is_in_document {
++                    mark_dirty_for_child_insert(parent);
++                }
++            }
++        }
++        self.doc.slot_assignments_dirty = true;
++        self.mutations_occurred |= new_parent_is_in_document;
++        if new_parent_is_in_document {
++            self.record_node_inserted(parent_id, child_id);
++        }
++    }
++
++    #[inline]
++    #[allow(unused_variables)]
++    fn record_node_inserted(&mut self, parent_id: NodeId, child_id: NodeId) {
++        devtools!(
++            self,
++            MutationRecord::NodeInserted(NodeInserted {
++                parent_id,
++                node_id: child_id,
++                previous_sibling_id: self.devtools_previous_sibling(parent_id, child_id),
++            })
++        );
+     }
+
+     pub fn deep_clone_node(&mut self, node_id: NodeId) -> NodeId {
+@@ -1288,8 +1543,18 @@ impl DocumentMutator<'_> {
+     /// children are styled by the traversal regardless; the element and its other children
+     /// only need restyling where its selector flags record a selector that depends on them.
+     fn restyle_for_child_list_change(&mut self, parent_id: NodeId, changed: Range<usize>) {
++        let flags = self.doc.nodes[parent_id].selector_flags().get();
++        if flags.is_empty() {
++            if self.doc.style_traversal_epoch == 0 {
++                mark_dirty_for_child_insert(&mut self.doc.nodes[parent_id]);
++            } else {
++                let parent = &mut self.doc.nodes[parent_id];
++                parent.set_dirty_descendants();
++                parent.mark_ancestors_dirty();
++            }
++            return;
++        }
+         let parent = &self.doc.nodes[parent_id];
+-        let flags = parent.selector_flags().get();
+         let mut hint = RestyleHint::empty();
+         if flags.intersects(
+             ElementSelectorFlags::HAS_EMPTY_SELECTOR
+@@ -1402,6 +1667,104 @@ impl DocumentMutator<'_> {
+         }
+     }
+
++    #[cold]
++    #[inline(never)]
++    fn append_or_create_text_non_initial(&mut self, parent_id: NodeId, text: &str) {
++        if let Some(last_id) = self.doc.nodes[parent_id].children().last() {
++            if self.doc.nodes[last_id].text_data().is_some() {
++                if text.is_empty() {
++                    return;
++                }
++                let _ = self.append_text_to_node(last_id, text);
++                return;
++            }
++        }
++        let text_id = self.doc.create_text_node(text);
++        self.append_children(parent_id, &[text_id]);
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn append_to_existing_text_initial(
++        &mut self,
++        parent_id: NodeId,
++        last_id: NodeId,
++        text: &str,
++        known_ascii: bool,
++    ) {
++        if text.is_empty() {
++            return;
++        }
++        let in_doc = self.doc.nodes[last_id].flags.is_in_document();
++        let non_rendered = self.doc.is_non_rendered_text_parent(parent_id);
++        if let Some(data) = self.doc.nodes[last_id].text_data_mut() {
++            data.content += text;
++        }
++        self.mutations_occurred |= in_doc;
++        if in_doc {
++            devtools!(
++                self,
++                MutationRecord::CharacterDataChanged(CharacterDataChanged { node_id: last_id })
++            );
++        }
++        if !non_rendered {
++            let is_ascii = self.doc.note_text_codepoints_hint(text, in_doc, known_ascii);
++            if in_doc && !is_ascii {
++                self.doc.note_svg_non_latin_write(parent_id, text);
++            }
++        }
++        self.maybe_record_node(Some(parent_id));
++    }
++
++    /// Parser hot path for `TreeSink::append(AppendText)`: appends `text` to the parent's last
++    /// child if it is a text node, otherwise creates a new text node and appends it.
++    #[inline]
++    pub fn append_or_create_text(&mut self, parent_id: NodeId, text: &str, known_ascii: bool) {
++        if self.doc.style_traversal_epoch != 0 {
++            self.append_or_create_text_non_initial(parent_id, text);
++            return;
++        }
++        let parent = &self.doc.nodes[parent_id];
++        let Some(list) = parent.children_list() else {
++            return;
++        };
++        if let Some(last_slot) = list.last_slot() {
++            if self
++                .doc
++                .nodes
++                .get_slot(last_slot)
++                .is_some_and(|n| n.text_data().is_some())
++            {
++                let last_id = self.doc.nodes.id_at(last_slot);
++                self.append_to_existing_text_initial(parent_id, last_id, text, known_ascii);
++                return;
++            }
++        }
++        let parent_slot = parent.flags.slot_index();
++        let parent_in_doc = parent.flags.is_in_document();
++        let parent_info = classify_parent(parent);
++        let new_parent_is_in_document = parent_in_doc && !parent_info.is_template;
++        let shared = crate::SharedStr::from(text);
++        let text_id = self.doc.create_connected_node(
++            parent_slot,
++            new_parent_is_in_document,
++            NodeData::Text(crate::TextNodeData::new(shared)),
++        );
++        self.link_initial_parse_child(
++            parent_slot,
++            text_id,
++            parent_info,
++            new_parent_is_in_document,
++        );
++        if new_parent_is_in_document && !parent_info.is_non_rendered {
++            let is_ascii = self.doc.note_text_codepoints_hint(text, true, known_ascii);
++            if !is_ascii {
++                self.doc.note_svg_non_latin_write(parent_id, text);
++            }
++        }
++        self.note_special_parent(parent_id, parent_info.special);
++    }
++
+     /// Remove all of the children from old_parent_id and append them to new_parent_id
+     pub fn append_children(&mut self, parent_id: NodeId, child_ids: &[NodeId]) {
+         self.add_children_to_parent(parent_id, child_ids, &|parent, child_ids| {
+@@ -1432,15 +1795,58 @@ impl DocumentMutator<'_> {
+         // Any child-list mutation can reshape slot assignment (host
+         // children, slot fallback, or slot discovery in a shadow tree).
+         self.doc.slot_assignments_dirty = true;
+-        let new_parent_is_in_document = self.doc.nodes[parent_id].flags.is_in_document()
+-            && !is_template_inert_context(self.doc, parent_id);
++        let parent_node = &self.doc.nodes[parent_id];
++        let new_parent_is_in_document =
++            parent_node.flags.is_in_document() && !is_template_node(parent_node);
+         self.mutations_occurred |= new_parent_is_in_document && !child_ids.is_empty();
+
++        // Fast path for the common parser/DOM case: appending a single fresh, unparented node.
++        if child_ids.len() == 1 {
++            let child_id = child_ids[0];
++            let child = &self.doc.nodes[child_id];
++            if child.parent_id().is_none()
++                && !child.flags.is_in_document()
++                && !child.contains_focus()
++            {
++                let new_parent = &mut self.doc.nodes[parent_id];
++                new_parent.insert_damage(ALL_DAMAGE);
++                let index = insert_children_fn(new_parent, child_ids);
++
++                let restyle_whole_parent =
++                    new_parent_is_in_document && insertion_restyles_whole_parent(new_parent);
++                if new_parent_is_in_document {
++                    if restyle_whole_parent {
++                        self.restyle_whole_parent(parent_id);
++                    } else {
++                        self.restyle_for_child_list_change(parent_id, index..index + 1);
++                    }
++                }
++
++                let child = &mut self.doc.nodes[child_id];
++                child.set_assigned_slot(None);
++                child.set_parent_id(Some(parent_id));
++                if new_parent_is_in_document && child.primary_styles().is_some() {
++                    child.set_restyle_hint(RestyleHint::restyle_subtree());
++                }
++                if new_parent_is_in_document {
++                    self.record_node_inserted(parent_id, child_id);
++                    self.process_added_subtree_inner(child_id, true);
++                    if self.doc.has_relative_selectors() {
++                        self.doc.invalidate_relative_selectors_for_insertion(child_id);
++                    }
++                }
++                self.maybe_record_node(parent_id);
++                return;
++            }
++        }
++
+         // A reparent is a removal from the old position, so it needs the same
+         // pre-unlink invalidation as remove_node.
+-        for &child_id in child_ids {
+-            if self.doc.nodes[child_id].parent_id().is_some() {
+-                self.doc.invalidate_relative_selectors_for_removal(child_id);
++        if self.doc.has_relative_selectors() {
++            for &child_id in child_ids {
++                if self.doc.nodes[child_id].parent_id().is_some() {
++                    self.doc.invalidate_relative_selectors_for_removal(child_id);
++                }
+             }
+         }
+
+@@ -1458,10 +1864,8 @@ impl DocumentMutator<'_> {
+         //
+         // A connected-to-connected move never flips is_in_document, so the id map is not
+         // re-derived below. Collect the moved nodes that cross a shadow boundary instead.
+-        let new_in_shadow = new_parent_is_in_document && {
+-            let parent = &self.doc.nodes[parent_id];
+-            parent.is_shadow_root() || parent.containing_shadow_root_id().is_some()
+-        };
++        let has_shadows = !self.doc.shadow_roots.is_empty();
++        let mut new_in_shadow_cached: Option<bool> = None;
+         let mut crossed_shadow_boundary = Vec::new();
+         // A reparent (as opposed to inserting a freshly created node) keeps a
+         // `<style>`'s node id, so its sheet needs re-anchoring after the move.
+@@ -1493,12 +1897,16 @@ impl DocumentMutator<'_> {
+             if child_was_in_doc {
+                 self.doc.base_epoch = self.doc.base_epoch.wrapping_add(1);
+             }
+-            if new_parent_is_in_document
+-                && child_was_in_doc
+-                && child.containing_shadow_root_id().is_some() != new_in_shadow
+-            {
+-                crossed_shadow_boundary.push(child_id);
++            if has_shadows && new_parent_is_in_document && child_was_in_doc {
++                let new_in_shadow = *new_in_shadow_cached.get_or_insert_with(|| {
++                    let parent = &self.doc.nodes[parent_id];
++                    parent.is_shadow_root() || parent.containing_shadow_root_id().is_some()
++                });
++                if self.doc.nodes[child_id].containing_shadow_root_id().is_some() != new_in_shadow {
++                    crossed_shadow_boundary.push(child_id);
++                }
+             }
++            let child = &mut self.doc.nodes[child_id];
+             // Reparenting invalidates any slot assignment; the next
+             // resolve's flush_slot_assignments re-establishes it.
+             child.set_assigned_slot(None);
+@@ -1566,14 +1974,7 @@ impl DocumentMutator<'_> {
+             }
+
+             if new_parent_is_in_document {
+-                devtools!(
+-                    self,
+-                    MutationRecord::NodeInserted(NodeInserted {
+-                        parent_id,
+-                        node_id: child_id,
+-                        previous_sibling_id: self.devtools_previous_sibling(parent_id, child_id),
+-                    })
+-                );
++                self.record_node_inserted(parent_id, child_id);
+             }
+
+             if new_parent_is_in_document && !child_was_in_doc {
+@@ -1582,8 +1983,10 @@ impl DocumentMutator<'_> {
+                 self.process_removed_subtree(child_id);
+             }
+         }
+-        for child_id in crossed_shadow_boundary {
+-            self.reindex_subtree_ids(child_id, new_in_shadow);
++        if let Some(new_in_shadow) = new_in_shadow_cached {
++            for child_id in crossed_shadow_boundary {
++                self.reindex_subtree_ids(child_id, new_in_shadow);
++            }
+         }
+
+         // Transfer :focus-within from the old ancestor chain to the new one (the
+@@ -1620,8 +2023,10 @@ impl DocumentMutator<'_> {
+             if child_ids.iter().any(|&id| self.doc.nodes[id].is_element()) {
+                 self.invalidate_keyframe_dependents(parent_id);
+             }
+-            for &child_id in child_ids.iter() {
+-                self.doc.invalidate_relative_selectors_for_insertion(child_id);
++            if self.doc.has_relative_selectors() {
++                for &child_id in child_ids.iter() {
++                    self.doc.invalidate_relative_selectors_for_insertion(child_id);
++                }
+             }
+         }
+
+@@ -2128,112 +2533,165 @@ impl<'doc> DocumentMutator<'doc> {
+     }
+
+     fn process_added_subtree(&mut self, node_id: NodeId) {
+-        self.doc.iter_subtree_mut(node_id, |node_id, doc| {
++        self.process_added_subtree_inner(node_id, false);
++    }
++
++    fn process_added_subtree_inner(&mut self, root_id: NodeId, root_known_in_doc: bool) {
++        self.doc.iter_subtree_mut(root_id, |node_id, doc| {
+             let parent_id = doc.nodes[node_id].parent_id();
+-            let in_template_contents =
+-                parent_id.is_some_and(|parent_id| is_template_inert_context(doc, parent_id));
+-            let in_document = !in_template_contents;
+-            if in_document
+-                && !parent_id.is_some_and(|parent_id| doc.is_non_rendered_text_parent(parent_id))
+-            {
+-                if let Some(text) = doc.nodes[node_id].text_data() {
+-                    doc.font_scan_needed = true;
+-                    note_connected_text_codepoints(
+-                        &mut doc.used_codepoints,
+-                        &mut doc.non_latin_text_writes,
+-                        &text.content,
+-                    );
+-                    if doc.has_svg_element
+-                        && crate::document::has_non_latin_svg_char(&text.content)
+-                        && parent_id.is_some_and(|p| {
+-                            crate::document::is_in_svg_text_context(&doc.nodes, p)
+-                        })
+-                    {
+-                        doc.svg_non_latin_text_writes =
+-                            doc.svg_non_latin_text_writes.wrapping_add(1);
++            let in_template_contents = if root_known_in_doc && node_id == root_id {
++                false
++            } else {
++                parent_id.is_some_and(|parent_id| is_template_inert_context(doc, parent_id))
++            };
++            Self::process_added_node_fields(
++                doc,
++                &mut self.title_node,
++                &mut self.style_nodes,
++                &mut self.form_nodes,
++                &mut self.eager_op_queue,
++                &mut self.target_dirty,
++                #[cfg(feature = "autofocus")]
++                &mut self.node_to_autofocus,
++                node_id,
++                parent_id,
++                in_template_contents,
++            );
++        });
++
++        self.flush_eager_if_any();
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn process_added_node_fields(
++        doc: &mut BaseDocument,
++        title_node: &mut Option<NodeId>,
++        style_nodes: &mut HashSet<NodeId>,
++        form_nodes: &mut HashSet<NodeId>,
++        eager_op_queue: &mut Vec<SpecialOp>,
++        target_dirty: &mut bool,
++        #[cfg(feature = "autofocus")] node_to_autofocus: &mut Option<NodeId>,
++        node_id: NodeId,
++        parent_id: Option<NodeId>,
++        in_template_contents: bool,
++    ) {
++        let in_document = !in_template_contents;
++        let node = &mut doc.nodes[node_id];
++        node.flags.set(NodeFlags::IS_IN_DOCUMENT, in_document);
++
++        if matches!(node.data, NodeData::Text(_)) {
++            if in_document {
++                if !parent_id.is_some_and(|pid| doc.is_non_rendered_text_parent(pid)) {
++                    let is_ascii = match doc.nodes[node_id].text_data() {
++                        Some(text) => {
++                            doc.font_scan_needed = true;
++                            crate::document::note_connected_text_codepoints_hint(
++                                &mut doc.used_codepoints,
++                                &mut doc.non_latin_text_writes,
++                                &text.content,
++                                false,
++                            )
++                        }
++                        None => true,
++                    };
++                    if !is_ascii && doc.has_svg_element {
++                        let content = doc.nodes[node_id]
++                            .text_data()
++                            .map(|text| text.content.clone());
++                        if let (Some(parent_id), Some(content)) = (parent_id, content) {
++                            doc.note_svg_non_latin_write(parent_id, &content);
++                        }
+                     }
+                 }
++                if parent_id.is_none() {
++                    doc.nodes[node_id].insert_damage(ALL_DAMAGE);
++                }
++            } else {
++                node.insert_damage(ALL_DAMAGE);
+             }
+-            let node = &mut doc.nodes[node_id];
+-            node.flags.set(NodeFlags::IS_IN_DOCUMENT, in_document);
+-            node.insert_damage(ALL_DAMAGE);
+-            if in_template_contents {
+-                return;
+-            }
++            return;
++        }
+
+-            // A connected id or `<a name>` can become the URL fragment's target. Read this
+-            // before the id-map update below, which borrows `doc` mutably again.
+-            if node.attr(local_name!("id")).is_some() || node.attr(local_name!("name")).is_some() {
+-                self.target_dirty = true;
+-            }
++        node.insert_damage(ALL_DAMAGE);
++        if in_template_contents {
++            return;
++        }
+
+-            // If the node has an "id" attribute, store it in the ID map.
+-            if node.element_data().and_then(ElementData::id_attr).is_some()
+-                && node.containing_shadow_root_id().is_none()
+-            {
+-                doc.add_node_to_id_map(node_id);
+-            }
++        let NodeData::Element(ref element) = node.data else {
++            return;
++        };
++        if *element.namespace() == ns!(svg) || element.name.local == local_name!("svg") {
++            doc.has_svg_element = true;
++        }
+
+-            let node = &mut doc.nodes[node_id];
+-            let NodeData::Element(ref mut element) = node.data else {
+-                return;
+-            };
+-            if *element.namespace() == ns!(svg) || element.name.local == local_name!("svg") {
+-                doc.has_svg_element = true;
+-            }
+-
+-            // Custom widgets replace the element's built-in tag-specific behaviour
+-            #[cfg(feature = "custom-widget")]
+-            let has_custom_widget = element.custom_widget_data().is_some();
+-            #[cfg(not(feature = "custom-widget"))]
+-            let has_custom_widget = false;
+-
+-            // Custom post-processing by element tag name
+-            let tag = element.name.local.as_ref();
+-            match tag {
+-                "title" => self.title_node = Some(node_id),
+-                "style" => {
+-                    self.style_nodes.insert(node_id);
+-                    doc.style_text_epoch = doc.style_text_epoch.wrapping_add(1);
+-                }
+-                "base" => {
+-                    doc.base_epoch = doc.base_epoch.wrapping_add(1);
+-                    doc.connected_bases.insert(node_id);
+-                }
+-                _ if has_custom_widget => {}
+-                "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
+-                "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
+-                "image" | "feImage" if cfg!(feature = "svg") && *element.namespace() == ns!(svg) => {
+-                    self.eager_op_queue.push(SpecialOp::LoadImage(node_id))
+-                }
+-                "iframe" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
+-                "canvas" => self
+-                    .eager_op_queue
+-                    .push(SpecialOp::LoadCustomPaintSource(node_id)),
+-                "button" | "fieldset" | "input" | "select" | "textarea" | "object" | "output" => {
+-                    self.eager_op_queue
+-                        .push(SpecialOp::ProcessButtonInput(node_id));
+-                    self.form_nodes.insert(node_id);
+-                }
+-                _ => {}
++        let has_id = !element.attrs.is_empty()
++            && element.id_attr().is_some_and(|id| !id.is_empty());
++        // A connected id or `<a name>` can become the URL fragment's target.
++        if has_id
++            || (!element.attrs.is_empty()
++                && (element.id_attr().is_some() || element.attr(local_name!("name")).is_some()))
++        {
++            *target_dirty = true;
++        }
++
++        // Custom widgets replace the element's built-in tag-specific behaviour
++        #[cfg(feature = "custom-widget")]
++        let has_custom_widget = element.custom_widget_data().is_some();
++        #[cfg(not(feature = "custom-widget"))]
++        let has_custom_widget = false;
++
++        // Custom post-processing by element tag name (atom equality, no string compare).
++        let tag = &element.name.local;
++        if *tag == local_name!("title") {
++            *title_node = Some(node_id);
++        } else if *tag == local_name!("style") {
++            style_nodes.insert(node_id);
++            doc.style_text_epoch = doc.style_text_epoch.wrapping_add(1);
++        } else if *tag == local_name!("base") {
++            doc.base_epoch = doc.base_epoch.wrapping_add(1);
++            doc.connected_bases.insert(node_id);
++        } else if !has_custom_widget {
++            if *tag == local_name!("link") {
++                eager_op_queue.push(SpecialOp::LoadStylesheet(node_id));
++            } else if *tag == local_name!("img") {
++                eager_op_queue.push(SpecialOp::LoadImage(node_id));
++            } else if cfg!(feature = "svg")
++                && (*tag == local_name!("image") || *tag == local_name!("feImage"))
++                && *element.namespace() == ns!(svg)
++            {
++                eager_op_queue.push(SpecialOp::LoadImage(node_id));
++            } else if *tag == local_name!("iframe") {
++                eager_op_queue.push(SpecialOp::LoadIframe(node_id));
++            } else if *tag == local_name!("canvas") {
++                eager_op_queue.push(SpecialOp::LoadCustomPaintSource(node_id));
++            } else if *tag == local_name!("button")
++                || *tag == local_name!("fieldset")
++                || *tag == local_name!("input")
++                || *tag == local_name!("select")
++                || *tag == local_name!("textarea")
++                || *tag == local_name!("object")
++                || *tag == local_name!("output")
++            {
++                eager_op_queue.push(SpecialOp::ProcessButtonInput(node_id));
++                form_nodes.insert(node_id);
+             }
++        }
+
+-            #[cfg(feature = "autofocus")]
+-            if node.is_focussable() {
+-                if let NodeData::Element(ref element) = node.data {
+-                    // `autofocus` is a boolean attribute, so presence alone enables it
+-                    // (`<input autofocus>`). "false" is still ignored, because Dioxus
+-                    // writes `autofocus: false` as the string "false".
+-                    if let Some(value) = element.attr(local_name!("autofocus")) {
+-                        if value != "false" {
+-                            self.node_to_autofocus = Some(node_id);
+-                        }
+-                    }
++        #[cfg(feature = "autofocus")]
++        if !element.attrs.is_empty() && element.is_focussable() {
++            // `autofocus` is a boolean attribute, so presence alone enables it
++            // (`<input autofocus>`). "false" is still ignored, because Dioxus
++            // writes `autofocus: false` as the string "false".
++            if let Some(value) = element.attr(local_name!("autofocus")) {
++                if value != "false" {
++                    *node_to_autofocus = Some(node_id);
+                 }
+             }
+-        });
++        }
+
+-        self.flush_eager_ops();
++        if has_id && should_index_id(doc, node_id) {
++            doc.add_node_to_id_map(node_id);
++        }
+     }
+
+     fn process_removed_subtree(&mut self, node_id: NodeId) {
+@@ -2364,13 +2822,11 @@ impl<'doc> DocumentMutator<'doc> {
+             return;
+         };
+
+-        match tag_name.as_ref() {
+-            "title" => self.title_node = Some(node_id),
+-            "style" => {
+-                self.style_nodes.insert(node_id);
+-                self.doc.style_text_epoch = self.doc.style_text_epoch.wrapping_add(1);
+-            }
+-            _ => {}
++        if *tag_name == local_name!("title") {
++            self.title_node = Some(node_id);
++        } else if *tag_name == local_name!("style") {
++            self.style_nodes.insert(node_id);
++            self.doc.style_text_epoch = self.doc.style_text_epoch.wrapping_add(1);
+         }
+     }
+
+diff --git a/src/node/attributes.rs b/src/node/attributes.rs
+index 47d596f..d39f919 100644
+--- a/src/node/attributes.rs
++++ b/src/node/attributes.rs
+@@ -32,9 +32,14 @@ pub struct Attribute {
+ static NS_EMPTY: Namespace = ns!();
+
+ impl Attribute {
++    #[inline(always)]
+     pub fn new(name: QualName, value: impl Into<super::SharedStr>) -> Self {
+         let QualName { prefix, ns, local } = name;
+-        let ext = (prefix.is_some() || ns != ns!()).then(|| Box::new((prefix, ns)));
++        let ext = if prefix.is_some() || ns != ns!() {
++            Some(Box::new((prefix, ns)))
++        } else {
++            None
++        };
+         Self {
+             name: AttrName { local },
+             value: value.into(),
+@@ -42,6 +47,16 @@ impl Attribute {
+         }
+     }
+
++    /// Creates an unprefixed, empty-namespace attribute directly from its local name.
++    #[inline(always)]
++    pub fn new_local(local: LocalName, value: impl Into<super::SharedStr>) -> Self {
++        Self {
++            name: AttrName { local },
++            value: value.into(),
++            ext: None,
++        }
++    }
++
+     /// The namespace of the attribute's name.
+     #[inline]
+     pub fn namespace(&self) -> &Namespace {
+@@ -132,6 +147,7 @@ impl Attributes {
+         }
+     }
+
++    #[inline]
+     fn one(attr: Attribute) -> Self {
+         let ptr = PoolBox::into_raw(PoolBox::new(attr));
+         Self {
+@@ -141,6 +157,7 @@ impl Attributes {
+         }
+     }
+
++    #[inline]
+     fn two(attrs: [Attribute; 2]) -> Self {
+         let ptr = PoolBox::into_raw(PoolBox::new(attrs));
+         Self {
+@@ -164,6 +181,7 @@ impl Attributes {
+         }
+     }
+
++    #[inline]
+     fn as_slice(&self) -> &[Attribute] {
+         match self.slot() {
+             // SAFETY: the box owns a live value.
+@@ -174,6 +192,7 @@ impl Attributes {
+         }
+     }
+
++    #[inline]
+     fn as_mut_slice(&mut self) -> &mut [Attribute] {
+         match self.slot() {
+             // SAFETY: the box owns a live value and `&mut self` is unique.
+@@ -252,10 +271,14 @@ impl Attributes {
+         }
+     }
+
++    #[inline]
+     pub fn shrink_to_fit(&mut self) {
+         if matches!(self.slot(), AttrSlot::Many) {
+             // SAFETY: clear low bits mean the `ThinVec` variant.
+-            unsafe { (*self.repr.many).shrink_to_fit() };
++            let vec = unsafe { &mut *self.repr.many };
++            if vec.capacity() > vec.len() {
++                vec.shrink_to_fit();
++            }
+         }
+     }
+
+@@ -315,6 +338,7 @@ impl From<Vec<Attribute>> for Attributes {
+ /// Collects straight into the list, without a `Vec` to copy from first. One or two attributes go
+ /// into pooled slots, so the common cases allocate no `ThinVec` header.
+ impl FromIterator<Attribute> for Attributes {
++    #[inline]
+     fn from_iter<I: IntoIterator<Item = Attribute>>(iter: I) -> Self {
+         let mut iter = iter.into_iter();
+         let Some(first) = iter.next() else {
+@@ -337,12 +361,14 @@ impl FromIterator<Attribute> for Attributes {
+
+ impl Deref for Attributes {
+     type Target = [Attribute];
++    #[inline(always)]
+     fn deref(&self) -> &Self::Target {
+         self.as_slice()
+     }
+ }
+
+ impl DerefMut for Attributes {
++    #[inline(always)]
+     fn deref_mut(&mut self) -> &mut Self::Target {
+         self.as_mut_slice()
+     }
+diff --git a/src/node/child_list.rs b/src/node/child_list.rs
+index 9801d0a..604a0a6 100644
+--- a/src/node/child_list.rs
++++ b/src/node/child_list.rs
+@@ -34,8 +34,9 @@ impl ChildList {
+         Self::from_vec(ThinVec::new())
+     }
+
++    #[inline]
+     fn one(index: u32) -> Self {
+-        assert!(index <= MAX_INLINE, "slot index {index} too large for an inline child");
++        assert!(index <= MAX_INLINE, "slot index too large for an inline child");
+         Self {
+             repr: Repr {
+                 raw: (index as usize) << 1 | 1,
+@@ -51,9 +52,13 @@ impl ChildList {
+         }
+     }
+
+-    /// The canonical list for `vec`: inline when it holds one child.
++    /// The canonical list for `vec`: inline when it holds one child, unallocated when empty.
+     fn normalized(vec: ThinVec<u32>) -> Self {
+-        if vec.len() == 1 { Self::one(vec[0]) } else { Self::from_vec(vec) }
++        match vec.len() {
++            0 => Self::new(),
++            1 => Self::one(vec[0]),
++            _ => Self::from_vec(vec),
++        }
+     }
+
+     #[inline]
+@@ -80,6 +85,14 @@ impl ChildList {
+         }
+     }
+
++    #[inline(always)]
++    pub(crate) fn last_slot(&self) -> Option<u32> {
++        match self.slots() {
++            ChildSlots::One(index) => Some(index),
++            ChildSlots::Many(slots) => slots.last().copied(),
++        }
++    }
++
+     /// Moves the contents out as a `ThinVec`, leaving the list empty.
+     pub(crate) fn take_vec(&mut self) -> ThinVec<u32> {
+         match self.inline() {
+@@ -109,15 +122,28 @@ impl ChildList {
+         result
+     }
+
++    /// Initial heap capacity allocated when a 1-child list grows to `Many`.
++    pub(crate) const INITIAL_HEAP_CAP: usize = 4;
++    /// Minimum unused slots required to justify a `shrink_to_fit` reallocation (32 B).
++    const SHRINK_MIN_SLACK: usize = 8;
++
++    fn promote_to_many(first: u32, second: u32) -> Self {
++        let mut vec = ThinVec::with_capacity(Self::INITIAL_HEAP_CAP);
++        vec.push(first);
++        vec.push(second);
++        Self::from_vec(vec)
++    }
++
++    #[inline]
+     pub(crate) fn push(&mut self, index: u32) {
+         match self.slots() {
+-            ChildSlots::Many([]) => *self = Self::one(index),
+-            ChildSlots::One(first) => {
+-                let mut vec = ThinVec::with_capacity(4);
+-                vec.push(first);
+-                vec.push(index);
+-                *self = Self::from_vec(vec);
++            ChildSlots::Many([]) => {
++                // `normalized` keeps empty lists on the unallocated `ThinVec::new()` sentinel,
++                // whose drop frees nothing, so overwriting it cannot leak.
++                debug_assert_eq!(unsafe { (*self.repr.many).capacity() }, 0);
++                *self = Self::one(index);
+             }
++            ChildSlots::One(first) => *self = Self::promote_to_many(first, index),
+             // SAFETY: an even word is the `ThinVec` variant.
+             ChildSlots::Many(_) => unsafe { (*self.repr.many).push(index) },
+         }
+@@ -142,10 +168,16 @@ impl ChildList {
+         *self = Self::new();
+     }
+
++    #[inline]
+     pub(crate) fn shrink_to_fit(&mut self) {
+         if self.inline().is_none() {
+             // SAFETY: an even word is the `ThinVec` variant.
+-            unsafe { (*self.repr.many).shrink_to_fit() };
++            let vec = unsafe { &mut *self.repr.many };
++            // Leave small slabs intact: shrinking <8 unused u32 slots saves <=28 bytes (often 0
++            // after allocator rounding) while forcing a realloc + copy on small containers.
++            if vec.capacity().saturating_sub(vec.len()) >= Self::SHRINK_MIN_SLACK {
++                vec.shrink_to_fit();
++            }
+         }
+     }
+ }
+@@ -197,5 +229,14 @@ mod tests {
+         assert!(matches!(list.slots(), ChildSlots::One(MAX_INLINE)));
+         list.clear();
+         assert_eq!(list.len(), 0);
++        // Emptying a heap-backed list via `retain` must canonicalize to capacity 0 before `push`.
++        for i in 1..=6 {
++            list.push(i);
++        }
++        list.retain(|_| false);
++        assert!(matches!(list.slots(), ChildSlots::Many([])));
++        list.push(42);
++        assert!(matches!(list.slots(), ChildSlots::One(42)));
++        assert_eq!(list.last_slot(), Some(42));
+     }
+ }
+diff --git a/src/node/element.rs b/src/node/element.rs
+index e9747c4..b203a74 100644
+--- a/src/node/element.rs
++++ b/src/node/element.rs
+@@ -46,7 +46,10 @@ macro_rules! local_names {
+ }
+
+ pub(crate) fn parse_classes(value: &str) -> ThinVec<Atom> {
+-    value.split_ascii_whitespace().map(Atom::from).collect()
++    let it = value.split_ascii_whitespace();
++    let mut out = ThinVec::with_capacity(it.clone().count());
++    out.extend(it.map(Atom::from));
++    out
+ }
+
+ crate::pool::impl_pooled!(
+@@ -975,6 +978,16 @@ impl NodeStateFlags {
+         ))
+     }
+
++    /// Like [`Self::for_node`], with `STYLO_DATA` already set for freshly created elements.
++    #[inline]
++    fn for_node_with_stylo(bits: ElementBits) -> Self {
++        Self(AtomicU32::new(
++            Self::INITIAL_STATE_WITH_STYLO
++                | u32::from(bits.0) << Self::ELEMENT_BITS_SHIFT
++                | display_code(StyloDisplay::Block) << Self::DISPLAY_SHIFT,
++        ))
++    }
++
+     #[inline]
+     fn selector_flags(&self) -> ElementSelectorFlags {
+         let bits = self.0.load(Ordering::Relaxed) & Self::SELECTOR_MASK;
+@@ -1603,6 +1616,9 @@ impl ElementData {
+
+     pub(crate) fn invalidate_presentational_hints(&mut self) {
+         let may_have = crate::stylo::may_have_presentational_hints(self);
++        if self.rare.is_none() && !may_have {
++            return;
++        }
+         self.update_cold(|cold| {
+             cold.presentational_hints.take();
+             cold.may_have_presentational_hints = may_have;
+@@ -1926,14 +1942,53 @@ impl SpecialElementData {
+     }
+ }
+
++/// Compact metadata computed during `ElementData::new_with_parse_meta` so `append_fresh_element`
++/// can attach a freshly created element without rescanning its attributes or tag name.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct ElementCreateMeta {
++    pub id_attr_idx: u16,
++    pub flags: u8,
++}
++
++impl ElementCreateMeta {
++    pub(crate) const HAS_STYLE: u8 = 1 << 0;
++    #[cfg(feature = "autofocus")]
++    pub(crate) const HAS_AUTOFOCUS: u8 = 1 << 1;
++    pub(crate) const IS_SPECIAL: u8 = 1 << 2;
++
++    #[inline(always)]
++    pub fn has_style(self) -> bool {
++        (self.flags & Self::HAS_STYLE) != 0
++    }
++
++    #[cfg(feature = "autofocus")]
++    #[inline(always)]
++    pub fn has_autofocus(self) -> bool {
++        (self.flags & Self::HAS_AUTOFOCUS) != 0
++    }
++
++    #[inline(always)]
++    pub fn is_special(self) -> bool {
++        (self.flags & Self::IS_SPECIAL) != 0
++    }
++
++    #[inline(always)]
++    pub fn id_idx(self) -> Option<usize> {
++        (self.id_attr_idx != u16::MAX).then_some(self.id_attr_idx as usize)
++    }
++}
++
+ impl ElementData {
+     pub fn new(name: QualName, attrs: impl Into<Attributes>) -> Self {
++        Self::new_with_parse_meta::<false>(name, attrs).0
++    }
++
++    #[inline(always)]
++    pub(crate) fn new_with_parse_meta<const INIT_STYLO: bool>(
++        name: QualName,
++        attrs: impl Into<Attributes>,
++    ) -> (Self, ElementCreateMeta) {
+         let attrs: Attributes = attrs.into();
+-        let classes = attrs
+-            .iter()
+-            .find(|attr| &attr.name.local == "class")
+-            .map(|attr| parse_classes(&attr.value))
+-            .unwrap_or_default();
+
+         let QualName { prefix, ns, local } = name;
+         let name_ns = match prefix {
+@@ -1944,46 +1999,198 @@ impl ElementData {
+             None if ns == ns!() => NameNs::Empty,
+             None => NameNs::Other,
+         };
++
++        let is_special = matches!(
++            local,
++            local_name!("title")
++                | local_name!("style")
++                | local_name!("base")
++                | local_name!("link")
++                | local_name!("img")
++                | local_name!("image")
++                | local_name!("feImage")
++                | local_name!("iframe")
++                | local_name!("canvas")
++                | local_name!("button")
++                | local_name!("fieldset")
++                | local_name!("input")
++                | local_name!("select")
++                | local_name!("textarea")
++                | local_name!("object")
++                | local_name!("output")
++        );
++
++        let (stylo_element_data, state_flags) = if INIT_STYLO {
++            (
++                StyloCell::new_all_damage(),
++                NodeStateFlags::for_node_with_stylo(ElementBits::new(name_ns)),
++            )
++        } else {
++            (
++                StyloCell::default(),
++                NodeStateFlags::for_node(ElementBits::new(name_ns)),
++            )
++        };
++
++        // Single pass over `attrs` to find `class`, `id`, `style`, `autofocus`, state attributes,
++        // and HTML presentational-hint attributes without re-scanning in `append_child`.
++        let mut class_idx: Option<usize> = None;
++        let mut id_attr_idx: u16 = u16::MAX;
++        let mut id_overflow = false;
++        let mut has_href = false;
++        let mut has_style = false;
++        let mut has_autofocus = false;
++        let mut has_tabindex = false;
++        let mut has_disabled = false;
++        let mut has_checked = false;
++        let mut has_open = false;
++        let mut may_have_hints = local == local_name!("bdi")
++            || (name_ns == NameNs::Html
++                && matches!(
++                    local,
++                    local_name!("html") | local_name!("body") | local_name!("table")
++                ));
++        for (i, attr) in attrs.iter().enumerate() {
++            match attr.name.local {
++                local_name!("class") => {
++                    if class_idx.is_none() {
++                        class_idx = Some(i);
++                    }
++                }
++                local_name!("id") => {
++                    if id_attr_idx == u16::MAX && !attr.value.is_empty() {
++                        if i < u16::MAX as usize {
++                            id_attr_idx = i as u16;
++                        } else {
++                            id_overflow = true;
++                        }
++                    }
++                }
++                local_name!("href") => has_href = true,
++                local_name!("style") => has_style = true,
++                local_name!("autofocus") => {
++                    if &*attr.value != "false" {
++                        has_autofocus = true;
++                    }
++                }
++                local_name!("tabindex") => has_tabindex = true,
++                local_name!("disabled") => has_disabled = true,
++                local_name!("checked") => has_checked = true,
++                local_name!("open") => has_open = true,
++                local_name!("lang")
++                | local_name!("align")
++                | local_name!("valign")
++                | local_name!("width")
++                | local_name!("height")
++                | local_name!("hspace")
++                | local_name!("vspace")
++                | local_name!("color")
++                | local_name!("size")
++                | local_name!("face")
++                | local_name!("border")
++                | local_name!("cellspacing")
++                | local_name!("cellpadding")
++                | local_name!("bgcolor")
++                | local_name!("hidden")
++                | local_name!("dir") => may_have_hints = true,
++                _ => {}
++            }
++        }
++        let classes = class_idx
++            .map(|i| parse_classes(&attrs[i].value))
++            .unwrap_or_default();
++
+         let mut data = ElementData {
+             name: ElementName { local },
+             classes,
+             attrs,
+             rare: None,
+
+-            stylo_element_data: Default::default(),
+-            state_flags: NodeStateFlags::for_node(ElementBits::new(name_ns)),
++            stylo_element_data,
++            state_flags,
+             layout_data: OnceCell::new(),
+         };
+         if name_ns == NameNs::Other {
+             data.update_cold(|cold| cold.name_ext = Some(Box::new((prefix, ns))));
+         }
+-        data.invalidate_presentational_hints();
+-        data.flush_is_focussable();
+-        data.flush_link_state();
++        if may_have_hints {
++            data.update_cold(|cold| cold.may_have_presentational_hints = true);
++        } else if name_ns == NameNs::Svg
++            || name_ns == NameNs::Other
++            || data.name.local == local_name!("body")
++        {
++            data.invalidate_presentational_hints();
++        }
++
++        let is_link = has_href && matches!(data.name.local, local_name!("a") | local_name!("area"));
++        if is_link {
++            data.state_flags.set_is_unvisited(true);
++        }
++
++        if has_tabindex || has_disabled {
++            data.flush_is_focussable();
++        } else if is_link
++            || matches!(
++                data.name.local,
++                local_name!("button")
++                    | local_name!("input")
++                    | local_name!("select")
++                    | local_name!("textarea")
++                    | local_name!("frame")
++                    | local_name!("iframe")
++                    | local_name!("summary")
++            )
++        {
++            data.set_element_bit(ElementBits::FOCUSSABLE, true);
++        }
+
+-        // Mirror the `checked` attribute into the element state so that `:checked`
+-        // selectors can be matched (and invalidated) from `ElementState`.
+-        if data.name.local == local_name!("input")
++        if has_checked
++            && data.name.local == local_name!("input")
+             && matches!(
+                 data.attr(local_name!("type")),
+                 Some("checkbox") | Some("radio")
+             )
+-            && data.has_attr(local_name!("checked"))
+         {
+             data.insert_element_state(ElementState::CHECKED);
+         }
+
+-        // The element state needs to be modified if the element can be disabled.
+-        if data.can_be_disabled() {
+-            data.insert_element_state(match data.has_attr(local_name!("disabled")) {
+-                true => ElementState::DISABLED,
+-                false => ElementState::ENABLED,
++        if matches!(
++            data.name.local,
++            local_name!("button")
++                | local_name!("input")
++                | local_name!("select")
++                | local_name!("textarea")
++        ) {
++            data.insert_element_state(if has_disabled {
++                ElementState::DISABLED
++            } else {
++                ElementState::ENABLED
+             });
+         }
+
+-        data.flush_open_state();
++        if has_open
++            && matches!(
++                data.name.local,
++                local_name!("details") | local_name!("dialog")
++            )
++        {
++            data.insert_element_state(ElementState::OPEN);
++        }
+
+-        data
++        let mut flags = 0u8;
++        if has_style {
++            flags |= ElementCreateMeta::HAS_STYLE;
++        }
++        #[cfg(feature = "autofocus")]
++        if has_autofocus && data.is_focussable() {
++            flags |= ElementCreateMeta::HAS_AUTOFOCUS;
++        }
++        #[cfg(not(feature = "autofocus"))]
++        let _ = has_autofocus;
++        if is_special || id_overflow {
++            flags |= ElementCreateMeta::IS_SPECIAL;
++        }
++        (data, ElementCreateMeta { id_attr_idx, flags })
+     }
+
+     #[inline]
+diff --git a/src/node/mod.rs b/src/node/mod.rs
+index 84e8e7b..7028d2a 100644
+--- a/src/node/mod.rs
++++ b/src/node/mod.rs
+@@ -1,7 +1,7 @@
+ #![allow(clippy::module_inception)]
+
+ mod attributes;
+-mod child_list;
++pub(crate) mod child_list;
+ #[cfg(feature = "custom-widget")]
+ mod custom_widget;
+ mod element;
+diff --git a/src/node/node.rs b/src/node/node.rs
+index aa930e9..4b4112b 100644
+--- a/src/node/node.rs
++++ b/src/node/node.rs
+@@ -93,7 +93,7 @@ const _: () = assert!(NodeFlags::all().bits() & SLOT_INDEX_MASK == 0);
+
+ impl NodeFlags {
+     #[inline(always)]
+-    fn slot_index(&self) -> u32 {
++    pub(crate) fn slot_index(&self) -> u32 {
+         self.bits() & SLOT_INDEX_MASK
+     }
+
+@@ -262,6 +262,7 @@ enum ChildRepr<'a> {
+ impl<'a> ChildIds<'a> {
+     const EMPTY: Self = ChildIds(ChildRepr::Ids(&[]));
+
++    #[inline(always)]
+     fn of(tree: *const crate::NodeTree, list: &'a super::child_list::ChildList) -> Self {
+         use super::child_list::ChildSlots;
+         ChildIds(match list.slots() {
+@@ -774,6 +775,7 @@ impl std::fmt::Debug for ElementBox {
+ }
+
+ impl ElementBox {
++    #[inline(always)]
+     pub fn new(element: ElementData) -> Self {
+         Self {
+             data: PoolBox::new(element),
+@@ -1036,6 +1038,7 @@ impl Node {
+             .and_then(|rare| rare.assigned_slot.get().get())
+     }
+
++    #[inline]
+     pub fn set_assigned_slot(&self, id: Option<NodeId>) {
+         if id.is_some() || self.has_rare() {
+             self.rare().assigned_slot.set(id.into());
+@@ -1516,7 +1519,7 @@ impl Node {
+     /// The state flags, if this node kind carries them (element or document
+     /// nodes). Returns `None` for text/comment nodes.
+     #[inline]
+-    fn state_flags(&self) -> Option<&NodeStateFlags> {
++    pub(crate) fn state_flags(&self) -> Option<&NodeStateFlags> {
+         match &self.data {
+             NodeData::Element(data) | NodeData::AnonymousBlock(data) => Some(&data.state_flags),
+             NodeData::Document(data) => Some(&data.state_flags),
+@@ -1584,6 +1587,24 @@ impl Node {
+ }
+
+ impl Node {
++    #[inline(always)]
++    pub(crate) fn new_connected(
++        tree: *mut crate::NodeTree,
++        id: NodeId,
++        parent_slot: u32,
++        in_doc: bool,
++        data: NodeData,
++    ) -> Self {
++        debug_assert!(parent_slot != 0 && parent_slot <= SLOT_INDEX_MASK);
++        let mut node = Self::new(tree, id, data);
++        node.links.set(parent_slot);
++        if in_doc {
++            node.flags.insert(NodeFlags::IS_IN_DOCUMENT);
++        }
++        node
++    }
++
++    #[inline]
+     pub(crate) fn new(tree: *mut crate::NodeTree, id: NodeId, data: NodeData) -> Self {
+         Self {
+             tree,
+@@ -1699,6 +1720,7 @@ impl Node {
+
+     /// Stores both links, keeping the side table entry exactly while the layout parent is
+     /// another node than the parent.
++    #[inline]
+     fn set_links(&self, parent: u32, layout_parent: u32) {
+         let kind = match layout_parent {
+             0 => LAYOUT_NONE,
+@@ -1746,8 +1768,15 @@ impl Node {
+         self.resolve(self.parent_index())
+     }
+
++    #[inline]
+     pub fn set_parent_id(&mut self, id: Option<NodeId>) {
+         let parent = self.link(id);
++        let cur = self.links.get();
++        if cur == 0 {
++            // Fresh node: LAYOUT_NONE == 0 and HAS_RARE == 0, so store `parent` directly.
++            self.links.set(parent);
++            return;
++        }
+         if parent != self.parent_index() {
+             self.set_links(parent, self.layout_parent_index());
+         }
+@@ -1780,7 +1809,7 @@ impl Node {
+     }
+
+     #[inline]
+-    fn children_list(&self) -> Option<&super::child_list::ChildList> {
++    pub(crate) fn children_list(&self) -> Option<&super::child_list::ChildList> {
+         match &self.data {
+             NodeData::Element(b) | NodeData::AnonymousBlock(b) => Some(&b.children),
+             NodeData::Document(d) => Some(&d.children),
+@@ -1814,11 +1843,17 @@ impl Node {
+         }
+     }
+
++    #[inline]
+     pub fn push_child(&mut self, id: NodeId) {
+         let index = link_index(self.tree, id);
++        self.push_child_slot(index);
++    }
++
++    #[inline(always)]
++    pub(crate) fn push_child_slot(&mut self, child_slot: u32) {
+         self.children_list_mut()
+             .expect("leaf node cannot have children")
+-            .push(index);
++            .push(child_slot);
+     }
+
+     pub fn insert_child(&mut self, i: usize, id: NodeId) {
+@@ -1903,6 +1938,7 @@ impl Node {
+         ids
+     }
+
++    #[inline]
+     pub fn shrink_children_to_fit(&mut self) {
+         if let Some(list) = self.children_list_mut() {
+             list.shrink_to_fit();
+diff --git a/src/node/shared_str.rs b/src/node/shared_str.rs
+index 8268ca6..6585925 100644
+--- a/src/node/shared_str.rs
++++ b/src/node/shared_str.rs
+@@ -124,7 +124,9 @@ impl SharedStr {
+     #[inline]
+     pub fn shrink_to_fit(&mut self) {
+         if let SharedStrRepr::Compact(s) = &mut self.0 {
+-            s.shrink_to_fit();
++            if s.capacity() > s.len() {
++                s.shrink_to_fit();
++            }
+         }
+     }
+
+@@ -132,8 +134,11 @@ impl SharedStr {
+     /// [`MAX_INTERN_BYTES`]), used by [`RepeatFilter`] in `shrink_node_storage`.
+     #[inline]
+     pub(crate) fn intern_candidate_hash<S: BuildHasher>(&self, hasher: &S) -> Option<u64> {
++        if !self.is_heap_allocated() {
++            return None;
++        }
+         let s = self.as_str();
+-        if !self.is_heap_allocated() || s.len() > MAX_INTERN_BYTES {
++        if s.len() > MAX_INTERN_BYTES {
+             return None;
+         }
+         Some(hasher.hash_one(s))
+diff --git a/src/node/stylo_data.rs b/src/node/stylo_data.rs
+index 4a63897..fe8a749 100644
+--- a/src/node/stylo_data.rs
++++ b/src/node/stylo_data.rs
+@@ -34,6 +34,9 @@ impl NodeStateFlags {
+
+     /// No stylo data, dirty and damaged descendants set, snapshot not handled.
+     pub(super) const INITIAL_STATE: u32 = Self::DIRTY_DESCENDANTS | Self::DAMAGED_DESCENDANTS;
++    /// Initialized stylo data plus dirty and damaged descendants set, snapshot not handled.
++    pub(super) const INITIAL_STATE_WITH_STYLO: u32 =
++        Self::STYLO_DATA | Self::DIRTY_DESCENDANTS | Self::DAMAGED_DESCENDANTS;
+
+     #[inline]
+     fn load(&self, bit: u32, order: Ordering) -> bool {
+@@ -129,6 +132,19 @@ pub struct StyloCell {
+     inner: UnsafeCell<ElementDataWrapper>,
+ }
+
++impl StyloCell {
++    /// Creates an initialized cell carrying `ALL_DAMAGE` directly so element creation does not
++    /// default-initialize and overwrite `style::data::ElementData` multiple times.
++    #[inline]
++    pub(crate) fn new_all_damage() -> Self {
++        let wrapper = ElementDataWrapper::default();
++        wrapper.borrow_mut().damage = ALL_DAMAGE;
++        Self {
++            inner: UnsafeCell::new(wrapper),
++        }
++    }
++}
++
+ impl Default for StyloCell {
+     fn default() -> Self {
+         Self {
+diff --git a/src/pool.rs b/src/pool.rs
+index 0a7e325..b36a2aa 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -12,7 +12,6 @@ use std::marker::PhantomData;
+ use std::mem::{align_of, size_of};
+ use std::ops::{Deref, DerefMut};
+ use std::ptr::NonNull;
+-use std::sync::Mutex;
+
+ /// Progressive chunk sizing from 4 KiB to 64 KiB: sparse pools strand little while large
+ /// documents amortize chunk allocations cleanly.
+@@ -21,10 +20,10 @@ const MAX_CHUNK_BYTES: usize = 64 << 10;
+
+ pub struct Pool {
+     /// Freed slots, linked through their first word.
+-    free: *mut u8,
++    free_head: *mut u8,
+     /// The unused tail of the newest chunk.
+     bump: *mut u8,
+-    end: *mut u8,
++    bump_end: *mut u8,
+     /// Every chunk this pool allocated, freed once `live` returns to zero.
+     chunks: Vec<(*mut u8, Layout)>,
+     /// Slots currently owned by a `PoolBox`, including ones held as a raw pointer.
+@@ -32,38 +31,160 @@ pub struct Pool {
+ }
+
+ // SAFETY: the raw pointers only address this pool's chunks, which stay allocated while any slot
+-// is live and are only freed under its Mutex; the pool is only touched under that Mutex.
++// is live and are only freed under the pool's lock; the pool is only touched under that lock.
+ unsafe impl Send for Pool {}
+
+ impl Pool {
+     pub const fn new() -> Self {
+         Self {
+-            free: std::ptr::null_mut(),
++            free_head: std::ptr::null_mut(),
+             bump: std::ptr::null_mut(),
+-            end: std::ptr::null_mut(),
++            bump_end: std::ptr::null_mut(),
+             chunks: Vec::new(),
+             live: 0,
+         }
+     }
++
++    #[inline(always)]
++    fn try_take_slot<T: Pooled>(&mut self, layout: Layout) -> Result<NonNull<T>, (usize, usize)> {
++        if let Some(slot) = NonNull::new(self.free_head) {
++            self.live += 1;
++            // SAFETY: a free slot holds the next free pointer in its first word (see `give_slot`).
++            self.free_head = unsafe { slot.as_ptr().cast::<*mut u8>().read() };
++            return Ok(slot.cast());
++        }
++        if (self.bump_end as usize) - (self.bump as usize) < layout.size() {
++            return Err((self.chunks.len(), self.chunks.capacity()));
++        }
++        self.live += 1;
++        let slot = self.bump;
++        // SAFETY: the check above leaves at least one slot between `bump` and `bump_end`.
++        self.bump = unsafe { slot.add(layout.size()) };
++        // SAFETY: `slot` is inside a live chunk, so it is not null.
++        Ok(unsafe { NonNull::new_unchecked(slot) }.cast())
++    }
++
++    /// # Safety
++    /// `slot` came from [`take_slot`] and holds no live value.
++    #[inline(always)]
++    unsafe fn give_slot_inner<T: Pooled>(
++        &mut self,
++        slot: NonNull<T>,
++    ) -> Option<Vec<(*mut u8, Layout)>> {
++        self.live -= 1;
++        if self.live == 0 {
++            let chunks = std::mem::take(&mut self.chunks);
++            self.free_head = std::ptr::null_mut();
++            self.bump = std::ptr::null_mut();
++            self.bump_end = std::ptr::null_mut();
++            return Some(chunks);
++        }
++        // SAFETY: a slot is at least pointer-sized and pointer-aligned (`slot_layout`).
++        unsafe { slot.as_ptr().cast::<*mut u8>().write(self.free_head) };
++        self.free_head = slot.as_ptr().cast();
++        None
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn dealloc_chunks(chunks: Vec<(*mut u8, Layout)>) {
++    for (ptr, layout) in chunks {
++        // SAFETY: every chunk came from `alloc` with this layout in `take_slot_cold`.
++        unsafe { dealloc(ptr, layout) };
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn take_slot_cold<T: Pooled>(
++    layout: Layout,
++    mut chunk_count: usize,
++    mut chunk_cap: usize,
++) -> NonNull<T> {
++    // Allocate both the chunk and any `Vec` growth outside `with_pool` so allocator hooks can
++    // never re-enter `T::with_pool` while `&mut Pool` is live.
++    let target = (MIN_CHUNK_BYTES << chunk_count.min(4)).min(MAX_CHUNK_BYTES);
++    let chunk =
++        Layout::from_size_align(target.max(layout.size()), layout.align()).unwrap_or(layout);
++    // SAFETY: `chunk` has a non-zero size.
++    let start = unsafe { alloc(chunk) };
++    if start.is_null() {
++        handle_alloc_error(chunk);
++    }
++    loop {
++        let mut spare = if chunk_count >= chunk_cap {
++            Vec::with_capacity((chunk_cap * 2).max(4))
++        } else {
++            Vec::new()
++        };
++        // SAFETY: closure performs no allocation, deallocation, or `Drop`, so it cannot re-enter.
++        let res = unsafe {
++            T::with_pool(|pool| {
++                if pool.chunks.len() == pool.chunks.capacity() {
++                    if spare.capacity() <= pool.chunks.len() {
++                        return Err((pool.chunks.len(), pool.chunks.capacity()));
++                    }
++                    spare.extend_from_slice(&pool.chunks);
++                    std::mem::swap(&mut pool.chunks, &mut spare);
++                }
++                pool.chunks.push((start, chunk));
++                pool.live += 1;
++                // SAFETY: `start + layout.size() <= start + chunk.size()` and `start` is non-null.
++                pool.bump = start.add(layout.size());
++                pool.bump_end = start.add(chunk.size());
++                Ok(NonNull::new_unchecked(start).cast())
++            })
++        };
++        drop(spare);
++        match res {
++            Ok(slot) => return slot,
++            Err((len, cap)) => {
++                chunk_count = len;
++                chunk_cap = cap;
++            }
++        }
++    }
+ }
+
+ /// A type whose boxes come from a pool. `slot_layout` must cover `T` and hold a pointer, and the
+ /// pool must only ever be used by this one type.
+ pub unsafe trait Pooled: Sized {
+-    fn pool() -> &'static Mutex<Pool>;
++    /// Runs `f` on this type's pool, under whatever lock that target needs.
++    ///
++    /// # Safety
++    /// `f` must not re-enter `with_pool` for the same `Self` type.
++    unsafe fn with_pool<R>(f: impl FnOnce(&mut Pool) -> R) -> R;
+ }
+
+-/// Implements [`Pooled`] for one or more types, giving each its own static [`Pool`].
++/// Implements [`Pooled`] for one or more types, giving each its own [`Pool`].
++///
++/// Nothing inside `f` may re-enter `with_pool` for the same type: all allocator and `Drop` calls
++/// stay outside `with_pool`, so the lock / `UnsafeCell` borrow is never taken twice.
+ macro_rules! impl_pooled {
+     ($($ty:ty),+ $(,)?) => {
+         $(
+-            // SAFETY: each type owns its own dedicated static `Pool`, and `slot_layout` pads
+-            // every slot to at least pointer size and alignment.
++            // SAFETY: each type owns its own dedicated `Pool`, and `slot_layout` pads every slot
++            // to at least pointer size and alignment.
+             unsafe impl $crate::pool::Pooled for $ty {
+-                fn pool() -> &'static std::sync::Mutex<$crate::pool::Pool> {
+-                    static POOL: std::sync::Mutex<$crate::pool::Pool> =
+-                        std::sync::Mutex::new($crate::pool::Pool::new());
+-                    &POOL
++                #[inline(always)]
++                unsafe fn with_pool<R>(f: impl FnOnce(&mut $crate::pool::Pool) -> R) -> R {
++                    // Single-threaded `wasm32` uses a thread-local `UnsafeCell`; callers never
++                    // allocate, drop, or re-enter `with_pool` inside `f`.
++                    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++                    {
++                        thread_local! {
++                            static POOL: std::cell::UnsafeCell<$crate::pool::Pool> =
++                                const { std::cell::UnsafeCell::new($crate::pool::Pool::new()) };
++                        }
++                        POOL.with(|pool| unsafe { f(&mut *pool.get()) })
++                    }
++                    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
++                    {
++                        static POOL: std::sync::Mutex<$crate::pool::Pool> =
++                            std::sync::Mutex::new($crate::pool::Pool::new());
++                        f(&mut POOL.lock().unwrap_or_else(|e| e.into_inner()))
++                    }
+                 }
+             }
+         )+
+@@ -80,57 +201,24 @@ const fn slot_layout<T>() -> Layout {
+     }
+ }
+
++#[inline(always)]
+ fn take_slot<T: Pooled>() -> NonNull<T> {
+     let layout = slot_layout::<T>();
+-    let mut pool = T::pool().lock().unwrap_or_else(|e| e.into_inner());
+-    pool.live += 1;
+-    if let Some(slot) = NonNull::new(pool.free) {
+-        // SAFETY: a free slot holds the next free pointer in its first word (see `give_slot`).
+-        pool.free = unsafe { slot.as_ptr().cast::<*mut u8>().read() };
+-        return slot.cast();
+-    }
+-    if (pool.end as usize) - (pool.bump as usize) < layout.size() {
+-        let target = (MIN_CHUNK_BYTES << pool.chunks.len().min(4)).min(MAX_CHUNK_BYTES);
+-        let chunk = Layout::from_size_align(target.max(layout.size()), layout.align())
+-            .unwrap_or(layout);
+-        // SAFETY: `chunk` has a non-zero size.
+-        let start = unsafe { alloc(chunk) };
+-        if start.is_null() {
+-            handle_alloc_error(chunk);
+-        }
+-        pool.chunks.push((start, chunk));
+-        pool.bump = start;
+-        // SAFETY: `start + chunk.size()` is one past the end of the allocation.
+-        pool.end = unsafe { start.add(chunk.size()) };
++    // SAFETY: `try_take_slot` performs no allocation or `Drop`, so it cannot re-enter `with_pool`.
++    match unsafe { T::with_pool(|pool| pool.try_take_slot::<T>(layout)) } {
++        Ok(slot) => slot,
++        Err((count, cap)) => take_slot_cold::<T>(layout, count, cap),
+     }
+-    let slot = pool.bump;
+-    // SAFETY: the check above leaves at least one slot between `bump` and `end`.
+-    pool.bump = unsafe { slot.add(layout.size()) };
+-    // SAFETY: `slot` is inside a live chunk, so it is not null.
+-    unsafe { NonNull::new_unchecked(slot) }.cast()
+ }
+
+ /// # Safety
+ /// `slot` came from `take_slot::<T>()` and holds no live value.
++#[inline(always)]
+ unsafe fn give_slot<T: Pooled>(slot: NonNull<T>) {
+-    let mut pool = T::pool().lock().unwrap_or_else(|e| e.into_inner());
+-    pool.live -= 1;
+-    if pool.live == 0 {
+-        // The last slot is going away, so nothing can point into these chunks any more. The
+-        // slot itself must not join the free list: its chunk is freed here.
+-        for (ptr, layout) in pool.chunks.drain(..) {
+-            // SAFETY: every chunk came from `alloc` with this layout in `take_slot`.
+-            unsafe { dealloc(ptr, layout) };
+-        }
+-        pool.chunks = Vec::new();
+-        pool.free = std::ptr::null_mut();
+-        pool.bump = std::ptr::null_mut();
+-        pool.end = std::ptr::null_mut();
+-        return;
++    // SAFETY: forwarded from caller; `give_slot_inner` performs no deallocation or `Drop`.
++    if let Some(chunks) = unsafe { T::with_pool(|pool| pool.give_slot_inner(slot)) } {
++        dealloc_chunks(chunks);
+     }
+-    // SAFETY: a slot is at least pointer-sized and pointer-aligned (`slot_layout`).
+-    unsafe { slot.as_ptr().cast::<*mut u8>().write(pool.free) };
+-    pool.free = slot.as_ptr().cast();
+ }
+
+ pub struct PoolBox<T: Pooled> {
+@@ -214,7 +302,8 @@ impl<T: Pooled + std::fmt::Debug> std::fmt::Debug for PoolBox<T> {
+     }
+ }
+
+-// SAFETY: a PoolBox owns its value like a Box; the pool it returns the slot to is a Mutex.
++// SAFETY: a PoolBox owns its value like a Box; the pool it returns the slot to is shared with
++// other boxes, not owned by this one.
+ unsafe impl<T: Pooled + Send> Send for PoolBox<T> {}
+ // SAFETY: as for Box, shared access only hands out `&T`.
+ unsafe impl<T: Pooled + Sync> Sync for PoolBox<T> {}
+@@ -225,12 +314,7 @@ mod tests {
+
+     #[derive(Debug, Clone, PartialEq)]
+     struct Probe(u64, String);
+-    unsafe impl Pooled for Probe {
+-        fn pool() -> &'static Mutex<Pool> {
+-            static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+-            &POOL
+-        }
+-    }
++    crate::pool::impl_pooled!(Probe);
+
+     #[test]
+     fn freed_slots_are_reused_and_values_survive() {
+@@ -250,31 +334,32 @@ mod tests {
+     /// A pool type of its own: the test above also touches the shared `Probe` pool, and these
+     /// assertions need to see the pool's whole state.
+     struct ChunkProbe(u64);
+-    unsafe impl Pooled for ChunkProbe {
+-        fn pool() -> &'static Mutex<Pool> {
+-            static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+-            &POOL
+-        }
+-    }
++    crate::pool::impl_pooled!(ChunkProbe);
+
+     #[test]
+     fn dropping_every_box_frees_the_chunks() {
+         let boxes: Vec<_> = (0..5000).map(|i| PoolBox::new(ChunkProbe(i))).collect();
+-        assert_eq!(ChunkProbe::pool().lock().unwrap().live, boxes.len());
+-        assert!(!ChunkProbe::pool().lock().unwrap().chunks.is_empty());
++        assert_eq!(unsafe { ChunkProbe::with_pool(|pool| pool.live) }, boxes.len());
++        assert!(unsafe { ChunkProbe::with_pool(|pool| !pool.chunks.is_empty()) });
+         drop(boxes);
+-        {
+-            let pool = ChunkProbe::pool().lock().unwrap();
+-            assert_eq!(pool.live, 0);
+-            assert!(pool.chunks.is_empty(), "the last release frees every chunk");
+-            assert!(pool.free.is_null() && pool.bump.is_null() && pool.end.is_null());
+-        }
++        let (live, chunks_empty, pointers_null) = unsafe {
++            ChunkProbe::with_pool(|pool| {
++                (
++                    pool.live,
++                    pool.chunks.is_empty(),
++                    pool.free_head.is_null() && pool.bump.is_null() && pool.bump_end.is_null(),
++                )
++            })
++        };
++        assert_eq!(live, 0);
++        assert!(chunks_empty, "the last release frees every chunk");
++        assert!(pointers_null);
+         // A fresh batch allocates new chunks and keeps its values.
+         let again: Vec<_> = (0..100).map(|i| PoolBox::new(ChunkProbe(i))).collect();
+         for (i, b) in again.iter().enumerate() {
+             assert_eq!(b.0, i as u64);
+         }
+         drop(again);
+-        assert_eq!(ChunkProbe::pool().lock().unwrap().live, 0);
++        assert_eq!(unsafe { ChunkProbe::with_pool(|pool| pool.live) }, 0);
+     }
+ }
+diff --git a/src/query_selector.rs b/src/query_selector.rs
+index 64120b5..b5da656 100644
+--- a/src/query_selector.rs
++++ b/src/query_selector.rs
+@@ -88,6 +88,18 @@ impl IdIndex {
+         self.len = kept;
+     }
+
++    fn reserve_empty(&mut self, expected: usize) {
++        if expected == 0 || !self.slots.is_empty() {
++            return;
++        }
++        const MIN_ID_INDEX_CAP: usize = 16;
++        let cap = (expected.saturating_mul(4) / 3 + 1)
++            .max(MIN_ID_INDEX_CAP)
++            .checked_next_power_of_two()
++            .expect("id index capacity overflow");
++        self.slots = vec![0u32; cap].into_boxed_slice();
++    }
++
+     /// Inserts `node_id` for `id`. Returns `Some(existing)` when a different node already holds
+     /// `id` so the caller can record `node_id` in `id_duplicates`.
+     pub(crate) fn insert(&mut self, nodes: &NodeTree, id: &str, node_id: NodeId) -> Option<NodeId> {
+@@ -134,10 +146,12 @@ impl IdIndex {
+         let mut empty = idx;
+         let mut cur = (idx + 1) & mask;
+         while self.slots[cur] != 0 {
+-            let cur_slot = self.slots[cur];
+-            let home = Self::slot_id(nodes, cur_slot).map_or(cur, |s| self.hash_id(s) & mask);
++            let slot = self.slots[cur];
++            let home = Self::slot_id(nodes, slot)
++                .map(|cur_id| self.hash_id(cur_id) & mask)
++                .unwrap_or(empty);
+             if cur.wrapping_sub(home) & mask >= cur.wrapping_sub(empty) & mask {
+-                self.slots[empty] = cur_slot;
++                self.slots[empty] = slot;
+                 self.slots[cur] = 0;
+                 empty = cur;
+             }
+@@ -188,60 +202,103 @@ impl SelectorCache {
+     }
+ }
+
+-impl BaseDocument {
+-    /// Find the node with the specified id attribute (if one exists).
+-    /// If multiple nodes have the same id, the first in tree order is returned.
+-    pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
+-        let first = self.nodes_to_id.get(&self.nodes, id)?;
+-        let Some(later) = self.id_duplicates.get(id) else {
+-            return Some(first);
+-        };
+-        let candidates: Vec<NodeId> = std::iter::once(first)
+-            .chain(later.iter().copied())
+-            .collect();
+-        self.first_in_tree_order(&candidates)
+-    }
+-
+-    /// Find the first of `candidates` in tree order
+-    fn first_in_tree_order(&self, candidates: &[NodeId]) -> Option<NodeId> {
+-        let mut stack = vec![self.root_node_id];
+-        while let Some(node_id) = stack.pop() {
+-            if candidates.contains(&node_id) {
+-                return Some(node_id);
+-            }
+-            stack.extend(self.nodes[node_id].children().iter().rev());
+-        }
+-        None
+-    }
++/// Lazily-materialized document ID index.
++///
++/// During initial HTML parsing, recording `id`-bearing elements into `pending` avoids SipHash
++/// computation, hash-table cache misses, and repeated `grow()` reallocations. On the first
++/// lookup or removal, `ensure_built` allocates the exact-sized `IdIndex` in one pass.
++#[derive(Default)]
++pub(crate) struct LazyIdMap {
++    built: bool,
++    pending: Vec<NodeId>,
++    index: IdIndex,
++    duplicates: HashMap<Box<str>, style::FxHashSet<NodeId>>,
++}
+
+-    /// Add `node_id` to the id-to-node map using its own `id` attribute without allocating.
+-    pub(crate) fn add_node_to_id_map(&mut self, node_id: NodeId) {
+-        let Some(id) = self
+-            .nodes
+-            .get(node_id)
+-            .and_then(|node| node.element_data())
+-            .and_then(ElementData::id_attr)
+-        else {
++impl LazyIdMap {
++    #[inline]
++    pub(crate) fn add_node(&mut self, nodes: &NodeTree, node_id: NodeId, id_attr_idx: Option<usize>) {
++        if !self.built {
++            self.pending.push(node_id);
++            return;
++        }
++        let Some(el) = nodes.get(node_id).and_then(|node| node.element_data()) else {
++            return;
++        };
++        let id = match id_attr_idx {
++            Some(idx) => el.attrs().get(idx).map(|attr| attr.value.as_str()),
++            None => el.id_attr(),
++        };
++        let Some(id) = id else {
+             return;
+         };
+         if id.is_empty() {
+             return;
+         }
+-        if self.nodes_to_id.insert(&self.nodes, id, node_id).is_some() {
+-            let later = match self.id_duplicates.get_mut(id) {
++        self.insert_indexed(nodes, id, node_id);
++    }
++
++    #[inline]
++    fn insert_indexed(&mut self, nodes: &NodeTree, id: &str, node_id: NodeId) {
++        if self.index.insert(nodes, id, node_id).is_some() {
++            let later = match self.duplicates.get_mut(id) {
+                 Some(later) => later,
+-                None => self.id_duplicates.entry(id.into()).or_default(),
++                None => self.duplicates.entry(id.into()).or_default(),
+             };
+-            if !later.contains(&node_id) {
+-                later.push(node_id);
++            later.insert(node_id);
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn materialize(&mut self, nodes: &NodeTree) {
++        self.built = true;
++        let pending = std::mem::take(&mut self.pending);
++        if pending.is_empty() {
++            return;
++        }
++        self.index.reserve_empty(pending.len());
++        for node_id in pending {
++            let Some(node) = nodes.get(node_id) else {
++                continue;
++            };
++            if !node.flags.is_in_document() || node.containing_shadow_root_id().is_some() {
++                continue;
+             }
++            let Some(id) = node.element_data().and_then(ElementData::id_attr) else {
++                continue;
++            };
++            if id.is_empty() {
++                continue;
++            }
++            self.insert_indexed(nodes, id, node_id);
+         }
+     }
+
+-    /// Remove `node_id` from the id-to-node map using its own `id` attribute without allocating.
+-    pub(crate) fn remove_node_from_id_map(&mut self, node_id: NodeId) {
+-        let Some(id) = self
+-            .nodes
++    #[inline]
++    fn ensure_built(&mut self, nodes: &NodeTree) {
++        if !self.built {
++            self.materialize(nodes);
++        }
++    }
++
++    pub(crate) fn get(&mut self, nodes: &NodeTree, root_node_id: NodeId, id: &str) -> Option<NodeId> {
++        if id.is_empty() {
++            return None;
++        }
++        self.ensure_built(nodes);
++        let first = self.index.get(nodes, id)?;
++        let Some(later) = self.duplicates.get(id) else {
++            return Some(first);
++        };
++        first_in_tree_order(nodes, root_node_id, first, later)
++    }
++
++    pub(crate) fn remove_node(&mut self, nodes: &NodeTree, node_id: NodeId) {
++        if !self.built && self.pending.is_empty() {
++            return;
++        }
++        let Some(id) = nodes
+             .get(node_id)
+             .and_then(|node| node.element_data())
+             .and_then(ElementData::id_attr)
+@@ -251,33 +308,82 @@ impl BaseDocument {
+         if id.is_empty() {
+             return;
+         }
+-        let Some(first) = self.nodes_to_id.get(&self.nodes, id) else {
++        self.ensure_built(nodes);
++        let Some(first) = self.index.get(nodes, id) else {
+             return;
+         };
+         if first != node_id {
+-            let remove_dup_key = self.id_duplicates.get_mut(id).is_some_and(|later| {
+-                later.retain(|nid| *nid != node_id);
++            let remove_dup_key = self.duplicates.get_mut(id).is_some_and(|later| {
++                later.remove(&node_id);
+                 later.is_empty()
+             });
+             if remove_dup_key {
+-                self.id_duplicates.remove(id);
++                self.duplicates.remove(id);
+             }
+             return;
+         }
+-        let (next, remove_dup_key) = match self.id_duplicates.get_mut(id) {
++        let (next, remove_dup_key) = match self.duplicates.get_mut(id) {
+             Some(later) => {
+-                let next = later.remove(0);
+-                (Some(next), later.is_empty())
++                let next = later.iter().copied().next();
++                if let Some(n) = next {
++                    later.remove(&n);
++                }
++                (next, later.is_empty())
+             }
+             None => (None, false),
+         };
+         if remove_dup_key {
+-            self.id_duplicates.remove(id);
++            self.duplicates.remove(id);
+         }
+         match next {
+-            Some(next) => self.nodes_to_id.replace(&self.nodes, id, next),
+-            None => self.nodes_to_id.remove(&self.nodes, id),
++            Some(next) => self.index.replace(nodes, id, next),
++            None => self.index.remove(nodes, id),
++        }
++    }
++}
++
++fn first_in_tree_order(
++    nodes: &NodeTree,
++    root_node_id: NodeId,
++    first: NodeId,
++    later: &style::FxHashSet<NodeId>,
++) -> Option<NodeId> {
++    let mut stack = vec![root_node_id];
++    while let Some(node_id) = stack.pop() {
++        if node_id == first || later.contains(&node_id) {
++            return Some(node_id);
+         }
++        stack.extend(nodes[node_id].children().iter().rev());
++    }
++    None
++}
++
++impl BaseDocument {
++    /// Find the node with the specified id attribute (if one exists).
++    /// If multiple nodes have the same id, the first in tree order is returned.
++    pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
++        self.id_map
++            .borrow_mut()
++            .get(&self.nodes, self.root_node_id, id)
++    }
++
++    /// Add `node_id` to the id-to-node map using an already-located `id` attribute index.
++    #[inline]
++    pub(crate) fn add_node_to_id_map_at(&mut self, node_id: NodeId, id_attr_idx: usize) {
++        self.id_map
++            .get_mut()
++            .add_node(&self.nodes, node_id, Some(id_attr_idx));
++    }
++
++    /// Add `node_id` to the id-to-node map using its own `id` attribute without allocating.
++    #[inline]
++    pub(crate) fn add_node_to_id_map(&mut self, node_id: NodeId) {
++        self.id_map.get_mut().add_node(&self.nodes, node_id, None);
++    }
++
++    /// Remove `node_id` from the id-to-node map using its own `id` attribute without allocating.
++    pub(crate) fn remove_node_from_id_map(&mut self, node_id: NodeId) {
++        self.id_map.get_mut().remove_node(&self.nodes, node_id);
+     }
+
+     /// Find the first node that matches the selector specified as a string
+diff --git a/src/stylo/presentational_hints.rs b/src/stylo/presentational_hints.rs
+index c7fc09b..adef1bc 100644
+--- a/src/stylo/presentational_hints.rs
++++ b/src/stylo/presentational_hints.rs
+@@ -138,6 +138,12 @@ pub(crate) fn may_have_hints(elem: &ElementData) -> bool {
+     let is_svg = *elem.namespace() == ns!(svg);
+     elem.attrs().iter().any(|attr| {
+         let name = &attr.name.local;
++        if *name == local_name!("class")
++            || *name == local_name!("id")
++            || *name == local_name!("href")
++        {
++            return false;
++        }
+         #[cfg(feature = "svg")]
+         if is_svg && *attr.namespace() == ns!() {
+             if super::svg_attrs::is_presentation_attribute(tag, name)
+diff --git a/src/tree.rs b/src/tree.rs
+index ac54144..8e589ad 100644
+--- a/src/tree.rs
++++ b/src/tree.rs
+@@ -215,6 +215,19 @@ impl NodeTree {
+         (!stale && self.contains_key(id)).then_some(id)
+     }
+
++    /// If no slot has ever been removed so slots `1..used` are all live at version 1,
++    /// returns `Some(used - 1)` in O(chunks) without walking every node.
++    #[inline]
++    pub fn dense_initial_count(&self) -> Option<usize> {
++        if self.versions.iter().all(Option::is_none) && self.used > 1 {
++            let count = (self.used - 1) as usize;
++            if self.live == count {
++                return Some(count);
++            }
++        }
++        None
++    }
++
+     /// The id of the node living in slot `index`. Nodes store their tree
+     /// links as bare slot indexes and rebuild full ids through this.
+     #[inline]
+@@ -330,6 +343,18 @@ impl NodeTree {
+         Some(unsafe { self.chunks.get_unchecked(chunk)[offset].assume_init_ref() })
+     }
+
++    /// Get a mutable reference to the live node in slot `index`, if occupied.
++    #[inline]
++    pub(crate) fn get_slot_mut(&mut self, index: u32) -> Option<&mut Node> {
++        let idx = index as usize;
++        if self.entry(idx)? & FREE != 0 {
++            return None;
++        }
++        let (chunk, offset) = split(idx);
++        // SAFETY: `entry(idx)` succeeded and lacks `FREE`, so the slot is initialized.
++        Some(unsafe { self.chunks.get_unchecked_mut(chunk)[offset].assume_init_mut() })
++    }
++
+     /// Get a reference to the node with the given id, if it is still live.
+     #[inline]
+     pub fn get(&self, id: NodeId) -> Option<&Node> {
+@@ -347,34 +372,61 @@ impl NodeTree {
+         Some(unsafe { self.chunks.get_unchecked_mut(chunk)[offset].assume_init_mut() })
+     }
+
+-    /// Insert a node constructed with knowledge of its own id.
+-    pub(crate) fn insert_with_key(&mut self, f: impl FnOnce(NodeId) -> Node) -> NodeId {
++    #[cold]
++    #[inline(never)]
++    fn grow_chunk_cold(
++        &mut self,
++    ) -> (
++        &mut [MaybeUninit<Node>; CHUNK_SLOTS],
++        &mut Option<Box<[u32; CHUNK_SLOTS]>>,
++    ) {
++        self.chunks.push(new_chunk());
++        self.versions.push(None);
++        (
++            self.chunks.last_mut().unwrap(),
++            self.versions.last_mut().unwrap(),
++        )
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn insert_from_free_list(&mut self, f: impl FnOnce(NodeId) -> Node) -> NodeId {
+         // Commit the slot only after `f` returns, so a panicking `f` leaves the tree unchanged.
+-        let reused = self.free.last().copied();
+-        let (index, version) = match reused {
+-            Some(index) => (index, next_version(*self.entry_mut(index as usize))),
+-            // A node keeps its slot index in the low bits of its flags word.
+-            None if self.used <= crate::node::SLOT_INDEX_MASK => (self.used, 1),
+-            None => panic!("node slot space exhausted"),
+-        };
++        let index = *self.free.last().unwrap();
++        let version = next_version(*self.entry_mut(index as usize));
+         let id = id_from_parts(index, version);
+         let node = f(id);
+-        if reused.is_some() {
+-            self.free.pop();
+-            self.slot_mut(index as usize).write(node);
+-            *self.entry_mut(index as usize) = version;
+-        } else {
+-            let (chunk, offset) = split(index as usize);
+-            if chunk == self.chunks.len() {
+-                self.chunks.push(new_chunk());
+-                self.versions.push(None);
+-            }
+-            self.used += 1;
+-            self.chunks[chunk][offset].write(node);
+-            if let Some(entries) = self.versions[chunk].as_deref_mut() {
+-                entries[offset] = version;
+-            }
++        self.free.pop();
++        self.slot_mut(index as usize).write(node);
++        *self.entry_mut(index as usize) = version;
++        self.live += 1;
++        id
++    }
++
++    /// Insert a node constructed with knowledge of its own id.
++    #[inline]
++    pub(crate) fn insert_with_key(&mut self, f: impl FnOnce(NodeId) -> Node) -> NodeId {
++        // Fast path: initial parse and append-only trees have an empty free list.
++        if !self.free.is_empty() {
++            return self.insert_from_free_list(f);
+         }
++        let index = self.used;
++        assert!(index <= crate::node::SLOT_INDEX_MASK, "node slot space exhausted");
++        let (chunk, offset) = split(index as usize);
++        let (chunk_arr, version_entry) =
++            match (self.chunks.get_mut(chunk), self.versions.get_mut(chunk)) {
++                (Some(c), Some(v)) => (&mut **c, v),
++                _ => self.grow_chunk_cold(),
++            };
++        let slot = &mut chunk_arr[offset];
++        let version_slot = version_entry.as_deref_mut().map(|e| &mut e[offset]);
++        let id = id_from_parts(index, 1);
++        let node = f(id);
++        slot.write(node);
++        if let Some(v) = version_slot {
++            *v = 1;
++        }
++        self.used = index + 1;
+         self.live += 1;
+         id
+     }
+@@ -407,6 +459,7 @@ impl NodeTree {
+     }
+
+     /// Iterate over all live `(NodeId, &Node)` pairs, in ascending slot order.
++    #[inline]
+     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &Node)> {
+         let used = self.used;
+         self.versions
+@@ -429,6 +482,7 @@ impl NodeTree {
+     }
+
+     /// Iterate over all live `(NodeId, &mut Node)` pairs, in ascending slot order.
++    #[inline]
+     pub fn iter_mut(&mut self) -> impl Iterator<Item = (NodeId, &mut Node)> {
+         let used = self.used;
+         self.versions
