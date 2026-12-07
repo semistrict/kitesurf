@@ -46,6 +46,7 @@ const CRATES = [
   { name: "vello_cpu", version: "0.4.0" },
   { name: "ratatui-image", version: "8.1.1" },
   { name: "jpeg-encoder", version: "0.7.0" },
+  { name: "html5ever", version: "0.40.1" },
 ];
 
 // Keep generated nested-repo commits independent of user/global Git configuration.

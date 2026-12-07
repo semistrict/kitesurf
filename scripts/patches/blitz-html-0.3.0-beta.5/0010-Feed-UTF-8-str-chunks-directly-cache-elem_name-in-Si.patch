@@ -1,0 +1,515 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 10 Dec 2026 16:59:41 +0000
+Subject: [PATCH] Feed UTF-8 str chunks directly, cache elem_name in
+ SinkHandle, and cut sink RefCell churn
+
+Feed valid &str parts in chunks directly via StrTendril::from_slice, cache element QualName on SinkHandle to avoid RefCell borrows on elem_name(), and implement html5ever's FastTreeSink slice/text hooks.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/html_document.rs |  14 ++
+ src/html_sink.rs     | 298 +++++++++++++++++++++++++++++++++----------
+ 2 files changed, 244 insertions(+), 68 deletions(-)
+
+diff --git a/src/html_document.rs b/src/html_document.rs
+index 6a2ce3f..46720d1 100644
+--- a/src/html_document.rs
++++ b/src/html_document.rs
+@@ -60,6 +60,20 @@ impl HtmlDocument {
+         })
+     }
+
++    /// Like [`from_html_with_scripting`](Self::from_html_with_scripting), parsing one or more
++    /// slices without concatenating them.
++    pub fn from_html_parts_with_scripting_deferred(
++        parts: &[&str],
++        config: DocumentConfig,
++        scripting: bool,
++    ) -> Self {
++        let mut doc = BaseDocument::new(config);
++        let mut mutr = doc.mutate();
++        DocumentHtmlParser::parse_parts_into_mutator_with_scripting(&mut mutr, parts, scripting);
++        drop(mutr);
++        HtmlDocument { inner: doc }
++    }
++
+     /// Parse XML (XHTML) into an [`HtmlDocument`]
+     pub fn from_xml(xml: &str, config: DocumentConfig) -> Self {
+         Self::parse_with(xml, config, DocumentHtmlParser::parse_xml_into_mutator)
+diff --git a/src/html_sink.rs b/src/html_sink.rs
+index 12a37fd..00064cd 100644
+--- a/src/html_sink.rs
++++ b/src/html_sink.rs
+@@ -4,40 +4,56 @@ use html5ever::ParseOpts;
+ use html5ever::tokenizer::TokenizerOpts;
+ use html5ever::tree_builder::TreeBuilderOpts;
+ use std::borrow::Cow;
+-use std::cell::{Cell, Ref, RefCell, RefMut};
++use std::cell::{Cell, RefCell, RefMut};
+
+ use blitz_dom::node::{Attribute, Attributes};
+-use blitz_dom::{DocumentMutator, ElementData, HtmlParserProvider, NodeId};
++use blitz_dom::{DocumentMutator, HtmlParserProvider, NodeId};
+ use html5ever::{
+     LocalName, Namespace, QualName,
+     interface::ElemName,
++    local_name, ns,
+     tendril::{StrTendril, TendrilSink},
+-    tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink},
++    tree_builder::{ElementFlags, FastTreeSink, NodeOrText, QuirksMode, TreeSink},
+ };
+
+ /// Convert an html5ever Attribute, which uses tendril for its value, to a blitz Attribute.
++#[inline(always)]
+ fn html5ever_to_blitz_attr(attr: html5ever::Attribute) -> Attribute {
+     Attribute::new(attr.name, &*attr.value)
+ }
+
+-/// An element's name as the parser sees it, borrowed from the document.
+-pub struct SinkElemName<'a>(Ref<'a, ElementData>);
++/// Parser handle carrying cached `(ns, local)` beside the `NodeId` so `TreeSink::elem_name`
++/// never borrows `DocumentMutator` or indexes `NodeTree`.
++#[derive(Clone, Debug)]
++pub struct SinkHandle {
++    id: NodeId,
++    ns: Namespace,
++    local: LocalName,
++}
+
+-impl std::fmt::Debug for SinkElemName<'_> {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        write!(f, "{:?}", self.0.expanded_name())
++impl SinkHandle {
++    #[inline(always)]
++    fn non_element(id: NodeId) -> Self {
++        Self {
++            id,
++            ns: ns!(),
++            local: local_name!(""),
++        }
+     }
+ }
+
+-impl ElemName for SinkElemName<'_> {
++/// An element's name as the parser sees it, borrowed directly from its [`SinkHandle`].
++pub type SinkElemName<'a> = &'a SinkHandle;
++
++impl ElemName for &SinkHandle {
+     #[inline(always)]
+     fn ns(&self) -> &Namespace {
+-        self.0.namespace()
++        &self.ns
+     }
+
+     #[inline(always)]
+     fn local_name(&self) -> &LocalName {
+-        &self.0.name.local
++        &self.local
+     }
+ }
+
+@@ -94,6 +110,7 @@ pub struct DocumentHtmlParser<'m, 'doc> {
+     document_mutator: RefCell<&'m mut DocumentMutator<'doc>>,
+
+     /// Errors that occurred during parsing.
++    #[cfg(feature = "tracing")]
+     pub errors: RefCell<Vec<Cow<'static, str>>>,
+
+     /// The document's quirks mode.
+@@ -369,10 +386,62 @@ fn sniff_xhtml(html: &str, ran_out: &RanOut) -> bool {
+             && root_element_has_xhtml_namespace(html, root_search_start, ran_out))
+ }
+
++const PARSE_CHUNK_BYTES: usize = 64 * 1024;
++
++/// Feeds valid UTF-8 slices into an html5ever/xml5ever `TendrilSink` in 64 KiB chunks without
++/// concatenating them, skipping `Utf8LossyDecoder` and `io::Read` while bounding peak tendril memory.
++fn feed_str_parts<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(mut sink: S, parts: &[&str]) {
++    let mut stripped_bom = false;
++    for &part in parts {
++        if part.is_empty() {
++            continue;
++        }
++        let mut rest = if !stripped_bom {
++            stripped_bom = true;
++            part.strip_prefix('\u{feff}').unwrap_or(part)
++        } else {
++            part
++        };
++        while !rest.is_empty() {
++            let mut end = PARSE_CHUNK_BYTES.min(rest.len());
++            while !rest.is_char_boundary(end) {
++                end += 1;
++            }
++            let (chunk, tail) = rest.split_at(end);
++            sink.process(StrTendril::from_slice(chunk));
++            rest = tail;
++        }
++    }
++    let _ = sink.finish();
++}
++
++fn is_xhtml_document_parts(parts: &[&str]) -> bool {
++    let mut non_empty = parts.iter().copied().filter(|s| !s.is_empty());
++    let Some(first) = non_empty.next() else {
++        return false;
++    };
++    if non_empty.next().is_none() {
++        return is_xhtml_document(first);
++    }
++    if let Some(decided) = is_xhtml_document_prefix(first) {
++        return decided;
++    }
++    // Concatenate only enough bytes to settle prolog/doctype/root sniffing.
++    let mut prefix = String::new();
++    for &part in parts {
++        prefix.push_str(part);
++        if let Some(decided) = is_xhtml_document_prefix(&prefix) {
++            return decided;
++        }
++    }
++    is_xhtml_document(&prefix)
++}
++
+ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
+     pub fn new(mutr: &'m mut DocumentMutator<'doc>) -> DocumentHtmlParser<'m, 'doc> {
+         DocumentHtmlParser {
+             document_mutator: RefCell::new(mutr),
++            #[cfg(feature = "tracing")]
+             errors: RefCell::new(Vec::new()),
+             quirks_mode: Cell::new(QuirksMode::NoQuirks),
+             is_xml: false,
+@@ -390,14 +459,29 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
+         html: &str,
+         scripting: bool,
+     ) {
+-        if is_xhtml_document(html) {
+-            Self::parse_xml_into_mutator(mutr, html);
++        Self::parse_parts_into_mutator_with_scripting(mutr, &[html], scripting);
++    }
++
++    /// Parses one or more UTF-8 slices directly without concatenating them.
++    pub fn parse_parts_into_mutator_with_scripting<'a, 'd>(
++        mutr: &'a mut DocumentMutator<'d>,
++        parts: &[&str],
++        scripting: bool,
++    ) {
++        if is_xhtml_document_parts(parts) {
++            let mut sink = DocumentHtmlParser::new(mutr);
++            sink.is_xml = true;
++            let mut opts = xml5ever::driver::XmlParseOpts::default();
++            opts.tokenizer.discard_bom = false;
++            feed_str_parts(xml5ever::driver::parse_document(sink, opts), parts);
+         } else {
+-            // Parse as HTML
+             let mut sink = DocumentHtmlParser::new(mutr);
+             sink.is_xml = false;
+             let opts = ParseOpts {
+-                tokenizer: TokenizerOpts::default(),
++                tokenizer: TokenizerOpts {
++                    discard_bom: false,
++                    ..TokenizerOpts::default()
++                },
+                 tree_builder: TreeBuilderOpts {
+                     exact_errors: false,
+                     scripting_enabled: scripting,
+@@ -406,10 +490,7 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
+                     quirks_mode: QuirksMode::NoQuirks,
+                 },
+             };
+-            html5ever::parse_document(sink, opts)
+-                .from_utf8()
+-                .read_from(&mut html.as_bytes())
+-                .unwrap();
++            feed_str_parts(html5ever::parse_document(sink, opts), parts);
+         }
+     }
+
+@@ -423,10 +504,9 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
+     pub fn parse_xml_into_mutator<'a, 'd>(mutr: &'a mut DocumentMutator<'d>, xml: &str) {
+         let mut sink = DocumentHtmlParser::new(mutr);
+         sink.is_xml = true;
+-        xml5ever::driver::parse_document(sink, Default::default())
+-            .from_utf8()
+-            .read_from(&mut xml.as_bytes())
+-            .unwrap();
++        let mut opts = xml5ever::driver::XmlParseOpts::default();
++        opts.tokenizer.discard_bom = false;
++        feed_str_parts(xml5ever::driver::parse_document(sink, opts), &[xml]);
+     }
+
+     pub fn parse_inner_html_into_mutator<'a, 'd>(
+@@ -445,10 +525,21 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
+         html: &str,
+         scripting: bool,
+     ) {
++        let context_handle = match mutr.element_name(element_id) {
++            Some(el) => SinkHandle {
++                id: element_id,
++                ns: el.namespace().clone(),
++                local: el.name.local.clone(),
++            },
++            None => SinkHandle::non_element(element_id),
++        };
+         let sink = DocumentHtmlParser::new(mutr);
+
+         let opts = ParseOpts {
+-            tokenizer: TokenizerOpts::default(),
++            tokenizer: TokenizerOpts {
++                discard_bom: false,
++                ..TokenizerOpts::default()
++            },
+             tree_builder: TreeBuilderOpts {
+                 exact_errors: false,
+                 scripting_enabled: scripting,
+@@ -459,10 +550,16 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
+         };
+         // The tokenizer reads a noscript context element's content as raw text only when this is
+         // set; the tree builder's flag alone would still build its markup as live elements.
+-        html5ever::driver::parse_fragment_for_element(sink, opts, element_id, scripting, None)
+-            .from_utf8()
+-            .read_from(&mut html.as_bytes())
+-            .unwrap();
++        feed_str_parts(
++            html5ever::driver::parse_fragment_for_element(
++                sink,
++                opts,
++                context_handle,
++                scripting,
++                None,
++            ),
++            &[html],
++        );
+
+         // html5ever creates a new fragment root node under the document node and parses the nodes into that fragment root.
+         // So here we move the children of the fragment root to element_id and then drop the fragment root.
+@@ -477,8 +574,7 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
+ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
+     type Output = ();
+
+-    // we use the ID of the nodes in the tree as the handle
+-    type Handle = NodeId;
++    type Handle = SinkHandle;
+
+     type ElemName<'a>
+         = SinkElemName<'a>
+@@ -492,77 +588,72 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
+         }
+     }
+
+-    fn parse_error(&self, msg: Cow<'static, str>) {
+-        self.errors.borrow_mut().push(msg);
++    fn parse_error(&self, _msg: Cow<'static, str>) {
++        #[cfg(feature = "tracing")]
++        self.errors.borrow_mut().push(_msg);
+     }
+
+     fn get_document(&self) -> Self::Handle {
+-        self.document_mutator.borrow().doc.root_node().id()
++        SinkHandle::non_element(self.document_mutator.borrow().doc.root_node().id())
+     }
+
++    #[inline(always)]
+     fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {
+-        SinkElemName(Ref::map(self.document_mutator.borrow(), |docm| {
+-            docm.element_name(*target)
+-                .expect("TreeSink::elem_name called on a node which is not an element!")
+-        }))
++        target
+     }
+
++    #[inline]
+     fn create_element(
+         &self,
+         name: QualName,
+         attrs: Vec<html5ever::Attribute>,
+         _flags: ElementFlags,
+     ) -> Self::Handle {
+-        let attrs: Attributes = attrs.into_iter().map(html5ever_to_blitz_attr).collect();
+-        self.mutr().create_element(name, attrs)
++        let ns = name.ns.clone();
++        let local = name.local.clone();
++        let mut mutr = self.mutr();
++        let converted = attrs
++            .into_iter()
++            .map(html5ever_to_blitz_attr)
++            .collect::<Attributes>();
++        let id = mutr.create_element(name, converted);
++        SinkHandle { id, ns, local }
+     }
+
+     fn create_comment(&self, text: StrTendril) -> Self::Handle {
+-        self.mutr().create_comment_node(&text)
++        SinkHandle::non_element(self.mutr().create_comment_node(&text))
+     }
+
+     fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
+-        self.mutr().create_comment_node("")
++        SinkHandle::non_element(self.mutr().create_comment_node(""))
+     }
+
++    #[inline]
+     fn append(&self, parent_id: &Self::Handle, child: NodeOrText<Self::Handle>) {
+         match child {
+-            NodeOrText::AppendNode(id) => self.mutr().append_children(*parent_id, &[id]),
+-            // If content to append is text, first attempt to append it to the last child of parent.
+-            // Else create a new text node and append it to the parent
+-            NodeOrText::AppendText(text) => {
+-                let last_child_id = self.mutr().last_child_id(*parent_id);
+-                let has_appended = if let Some(id) = last_child_id {
+-                    self.mutr().append_text_to_node(id, &text).is_ok()
+-                } else {
+-                    false
+-                };
+-                if !has_appended {
+-                    let new_child_id = self.mutr().create_text_node(&text);
+-                    self.mutr().append_children(*parent_id, &[new_child_id]);
+-                }
+-            }
++            NodeOrText::AppendNode(node) => self.mutr().append_children(parent_id.id, &[node.id]),
++            NodeOrText::AppendText(text) => self.append_text_slice(parent_id, &text, false),
+         }
+     }
+
+     // Note: The tree builder promises we won't have a text node after the insertion point.
+     // https://github.com/servo/html5ever/blob/main/rcdom/lib.rs#L338
+     fn append_before_sibling(&self, sibling_id: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
++        let mut mutr = self.mutr();
+         match new_node {
+-            NodeOrText::AppendNode(id) => self.mutr().insert_nodes_before(*sibling_id, &[id]),
++            NodeOrText::AppendNode(node) => mutr.insert_nodes_before(sibling_id.id, &[node.id]),
+             // If content to append is text, first attempt to append it to the node before sibling_node
+             // Else create a new text node and insert it before sibling_node
+             NodeOrText::AppendText(text) => {
+-                let previous_sibling_id = self.mutr().previous_sibling_id(*sibling_id);
++                let previous_sibling_id = mutr.previous_sibling_id(sibling_id.id);
+                 let has_appended = if let Some(id) = previous_sibling_id {
+-                    self.mutr().append_text_to_node(id, &text).is_ok()
++                    mutr.append_text_to_node(id, &text).is_ok()
+                 } else {
+                     false
+                 };
+                 if !has_appended {
+-                    let new_child_id = self.mutr().create_text_node(&text);
+-                    self.mutr()
+-                        .insert_nodes_before(*sibling_id, &[new_child_id]);
++                    let new_child_id = mutr.create_text_node(&text);
++                    mutr.insert_nodes_before(sibling_id.id, &[new_child_id]);
+                 }
+             }
+         };
+@@ -574,7 +665,7 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
+         prev_element: &Self::Handle,
+         child: NodeOrText<Self::Handle>,
+     ) {
+-        if self.mutr().node_has_parent(*element) {
++        if self.mutr().node_has_parent(element.id) {
+             self.append_before_sibling(element, child);
+         } else {
+             self.append(prev_element, child);
+@@ -597,11 +688,11 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
+         // on first access. Upstream's detached contents node is invisible to
+         // the shim, and would leave every parsed template (markup, innerHTML,
+         // declarative shadow roots) with an empty `.content`.
+-        *target
++        target.clone()
+     }
+
+     fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
+-        x == y
++        x.id == y.id
+     }
+
+     fn set_quirks_mode(&self, mode: QuirksMode) {
+@@ -619,16 +710,87 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
+
+     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<html5ever::Attribute>) {
+         let attrs = attrs.into_iter().map(html5ever_to_blitz_attr).collect();
+-        self.mutr().add_attrs_if_missing(*target, attrs);
++        self.mutr().add_attrs_if_missing(target.id, attrs);
+     }
+
+     fn remove_from_parent(&self, target: &Self::Handle) {
+-        self.mutr().remove_node(*target);
++        self.mutr().remove_node(target.id);
+     }
+
+     fn reparent_children(&self, old_parent_id: &Self::Handle, new_parent_id: &Self::Handle) {
+         self.mutr()
+-            .reparent_children(*old_parent_id, *new_parent_id);
++            .reparent_children(old_parent_id.id, new_parent_id.id);
++    }
++}
++
++#[inline(always)]
++fn convert_slice_attr(buf: &str, slot: &mut (LocalName, u32, u32)) -> Attribute {
++    let attr_local = std::mem::take(&mut slot.0);
++    let (vs, ve) = (slot.1 as usize, slot.2 as usize);
++    let slice = if ve <= vs {
++        ""
++    } else {
++        buf.get(vs..ve).unwrap_or("")
++    };
++    Attribute::new_local(attr_local, blitz_dom::SharedStr::from(slice))
++}
++
++#[inline]
++fn take_slice_attrs(buf: &str, attrs: &mut [(LocalName, u32, u32)]) -> Attributes {
++    match attrs {
++        [a] => [convert_slice_attr(buf, a)].into_iter().collect(),
++        [a, b] => [convert_slice_attr(buf, a), convert_slice_attr(buf, b)]
++            .into_iter()
++            .collect(),
++        _ => attrs
++            .iter_mut()
++            .map(|slot| convert_slice_attr(buf, slot))
++            .collect(),
++    }
++}
++
++impl<'m, 'doc> FastTreeSink for DocumentHtmlParser<'m, 'doc> {
++    const SUPPORTS_DEFERRED_FMT_ATTRS: bool = true;
++
++    #[cold]
++    fn clone_element_attrs(&self, handle: &Self::Handle) -> Vec<html5ever::Attribute> {
++        let mutr = self.document_mutator.borrow();
++        let Some(el) = mutr.element_name(handle.id) else {
++            return Vec::new();
++        };
++        el.attrs
++            .iter()
++            .map(|a| html5ever::Attribute {
++                name: a.qual_name(),
++                value: StrTendril::from_slice(&a.value),
++            })
++            .collect()
++    }
++
++    #[inline]
++    fn append_text_slice(&self, parent: &Self::Handle, text: &str, known_ascii: bool) {
++        self.mutr().append_or_create_text(parent.id, text, known_ascii);
++    }
++
++    #[inline]
++    fn create_and_append_element_slices(
++        &self,
++        parent: &Self::Handle,
++        name: QualName,
++        buf: &str,
++        attrs: &mut [(LocalName, u32, u32)],
++        _flags: ElementFlags,
++    ) -> Self::Handle {
++        let ns = name.ns.clone();
++        let local = name.local.clone();
++        let mut mutr = self.mutr();
++        let converted = if attrs.is_empty() {
++            Attributes::default()
++        } else {
++            take_slice_attrs(buf, attrs)
++        };
++        let id = mutr.create_and_append_fresh_element(parent.id, name, converted);
++        SinkHandle { id, ns, local }
+     }
+ }
+

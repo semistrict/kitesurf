@@ -1,0 +1,2993 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 7 Dec 2026 09:37:21 +0000
+Subject: [PATCH] Add wasm32 SIMD128 data-state scan and fast-path tag/entity
+ tokenizer
+
+Enable safe wasm32 SIMD128 data-state scanning, a cursor-based states::Data fast loop, well-formed ASCII start/end tag and entity fast paths, zero-copy FastTreeSink hooks (process_text_slice, try_pop_end_tag, try_process_fast_start_tag, create_and_append_element_slices), and deferred formatting-element attribute cloning (FormatEntry::DeferredElement), falling back cleanly to the standard state machine and tree builder on any edge case.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/driver.rs              |   14 +-
+ src/tokenizer/interface.rs |   50 ++
+ src/tokenizer/mod.rs       | 1292 +++++++++++++++++++++++++++++++++++-
+ src/tree_builder/mod.rs    |  930 ++++++++++++++++++++++++--
+ src/tree_builder/rules.rs  |   28 +-
+ src/tree_builder/types.rs  |    5 +
+ 6 files changed, 2222 insertions(+), 97 deletions(-)
+
+diff --git a/src/driver.rs b/src/driver.rs
+index 783e0d9..dc5cca5 100644
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -11,7 +11,7 @@
+
+ use crate::buffer_queue::BufferQueue;
+ use crate::tokenizer::{Tokenizer, TokenizerOpts};
+-use crate::tree_builder::{create_element, TreeBuilder, TreeBuilderOpts, TreeSink};
++use crate::tree_builder::{create_element, FastTreeSink, TreeBuilder, TreeBuilderOpts};
+ use crate::{Attribute, QualName};
+ use markup5ever::TokenizerResult;
+ use std::borrow::Cow;
+@@ -39,7 +39,7 @@ pub struct ParseOpts {
+ /// If your input is bytes, use `Parser::from_utf8`.
+ pub fn parse_document<Sink>(sink: Sink, opts: ParseOpts) -> Parser<Sink>
+ where
+-    Sink: TreeSink,
++    Sink: FastTreeSink,
+ {
+     let tb = TreeBuilder::new(sink, opts.tree_builder);
+     let tok = Tokenizer::new(tb, opts.tokenizer);
+@@ -64,7 +64,7 @@ pub fn parse_fragment<Sink>(
+     context_element_allows_scripting: bool,
+ ) -> Parser<Sink>
+ where
+-    Sink: TreeSink,
++    Sink: FastTreeSink,
+ {
+     let context_elem = create_element(&sink, context_name, context_attrs);
+     parse_fragment_for_element(
+@@ -86,7 +86,7 @@ pub fn parse_fragment_for_element<Sink>(
+     form_element: Option<Sink::Handle>,
+ ) -> Parser<Sink>
+ where
+-    Sink: TreeSink,
++    Sink: FastTreeSink,
+ {
+     let tree_builder =
+         TreeBuilder::new_for_fragment(sink, context_element, form_element, opts.tree_builder);
+@@ -107,13 +107,13 @@ where
+ /// ready to receive Unicode input through the `tendril::TendrilSink` trait’s methods.
+ pub struct Parser<Sink>
+ where
+-    Sink: TreeSink,
++    Sink: FastTreeSink,
+ {
+     pub tokenizer: Tokenizer<TreeBuilder<Sink::Handle, Sink>>,
+     pub input_buffer: BufferQueue,
+ }
+
+-impl<Sink: TreeSink> TendrilSink<tendril::fmt::UTF8> for Parser<Sink> {
++impl<Sink: FastTreeSink> TendrilSink<tendril::fmt::UTF8> for Parser<Sink> {
+     fn process(&mut self, t: StrTendril) {
+         self.input_buffer.push_back(t);
+         self.loop_until_done();
+@@ -138,7 +138,7 @@ impl<Sink: TreeSink> TendrilSink<tendril::fmt::UTF8> for Parser<Sink> {
+     }
+ }
+
+-impl<Sink: TreeSink> Parser<Sink> {
++impl<Sink: FastTreeSink> Parser<Sink> {
+     /// Wrap this parser into a `TendrilSink` that accepts UTF-8 bytes.
+     ///
+     /// Use this when your input is bytes that are known to be in the UTF-8 encoding.
+diff --git a/src/tokenizer/interface.rs b/src/tokenizer/interface.rs
+index b1436a7..3c9d7db 100644
+--- a/src/tokenizer/interface.rs
++++ b/src/tokenizer/interface.rs
+@@ -127,6 +127,56 @@ pub trait TokenSink {
+     /// Process a token.
+     fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<Self::Handle>;
+
++    /// Zero-copy fast path for plain data-state text slices that need no `StrTendril` refcount.
++    /// `known_ascii` is `true` only when every byte in `text` has already been proven `< 0x80`.
++    #[inline]
++    fn process_text_slice(&self, text: &str, line_number: u64, _known_ascii: bool) {
++        let _ = self.process_token(
++            Token::CharacterTokens(StrTendril::from_slice(text)),
++            line_number,
++        );
++    }
++
++    /// Fast path for well-formed lowercase ASCII end tags `</name>` in `states::Data`.
++    /// Returns `true` if handled directly without interning a `LocalName` or building a `Tag`.
++    #[inline]
++    fn try_pop_end_tag(&self, _name_bytes: &[u8]) -> bool {
++        false
++    }
++
++    /// When `true`, `try_process_fast_start_tag_raw` handles fast start tags directly from raw
++    /// byte spans, skipping `LocalName` interning and `try_process_fast_start_tag`.
++    const USE_RAW_START_TAG: bool = false;
++
++    /// Raw byte-span fast path for well-formed ASCII start tags without entities, invoked before
++    /// interning tag or attribute names into `LocalName` when [`Self::USE_RAW_START_TAG`] is
++    /// `true`. Returning `true` consumes the tag; `false` requests fallback `Tag` emission.
++    #[inline]
++    fn try_process_fast_start_tag_raw(
++        &self,
++        _name_bytes: &[u8],
++        _tag_has_upper: bool,
++        _buf: &[u8],
++        _attr_spans: &[(u32, u32, u32, u32, bool, bool)],
++        _all_vals_ascii: bool,
++        _self_closing: bool,
++    ) -> bool {
++        false
++    }
++
++    /// Fast path for well-formed ASCII start tags whose attribute values are plain slices in `buf`
++    /// (no entities). Returns `true` if handled directly.
++    #[inline]
++    fn try_process_fast_start_tag(
++        &self,
++        _name: &LocalName,
++        _buf: &str,
++        _attrs: &mut [(LocalName, u32, u32)],
++        _self_closing: bool,
++    ) -> bool {
++        false
++    }
++
+     /// Signal that tokenization reached the end of the document.
+     fn end(&self) {}
+
+diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
+index b388fe2..fbd23ff 100644
+--- a/src/tokenizer/mod.rs
++++ b/src/tokenizer/mod.rs
+@@ -25,7 +25,7 @@ use self::char_ref::{CharRef, CharRefTokenizer};
+ use crate::util::str::lower_ascii_letter;
+
+ use log::{debug, trace};
+-use markup5ever::{ns, small_char_set, TokenizerResult};
++use markup5ever::{local_name, ns, small_char_set, TokenizerResult};
+ use std::borrow::Cow::{self, Borrowed};
+ use std::cell::{Cell, RefCell, RefMut};
+ use std::cmp::Reverse;
+@@ -41,6 +41,21 @@ mod char_ref;
+ mod interface;
+ pub mod states;
+
++#[cfg(any(
++    target_arch = "x86",
++    target_arch = "x86_64",
++    target_arch = "aarch64",
++    all(target_arch = "wasm32", target_feature = "simd128")
++))]
++enum FastTagOutcome {
++    Consumed {
++        next_cursor: usize,
++        extra_lines: u64,
++        start_span: Option<(u32, u32, bool)>,
++    },
++    Tag(Tag, usize, u64),
++}
++
+ /// The result of invoking the tokenizer once.
+ pub enum ProcessResult<Handle> {
+     /// The tokenizer should be re-invoked immediately.
+@@ -181,6 +196,12 @@ pub struct Tokenizer<Sink> {
+
+     /// Track current line
+     current_line: Cell<u64>,
++
++    /// Reusable attribute-span scratch buffer for `try_fast_parse_tag_at`.
++    fast_attr_spans: RefCell<Vec<(u32, u32, u32, u32, bool, bool)>>,
++
++    /// Reusable `(LocalName, val_start, val_end)` scratch buffer for zero-copy fast start tags.
++    fast_attrs_buf: Cell<Vec<(LocalName, u32, u32)>>,
+ }
+
+ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -216,6 +237,8 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             state_profile: RefCell::new(BTreeMap::new()),
+             time_in_sink: Cell::new(0),
+             current_line: Cell::new(1),
++            fast_attr_spans: RefCell::new(Vec::new()),
++            fast_attrs_buf: Cell::new(Vec::new()),
+         }
+     }
+
+@@ -242,6 +265,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         self.state.set(states::Plaintext);
+     }
+
++    #[inline]
+     fn process_token(&self, token: Token) -> TokenSinkResult<Sink::Handle> {
+         if self.opts.profile {
+             let (ret, dt) = time!(self.sink.process_token(token, self.current_line.get()));
+@@ -252,6 +276,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         }
+     }
+
++    #[inline]
+     fn process_token_and_continue(&self, token: Token) {
+         assert!(matches!(
+             self.process_token(token),
+@@ -461,15 +486,18 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             },
+         }
+
+-        let token = TagToken(Tag {
++        let token = Tag {
+             kind: self.current_tag_kind.get(),
+             name,
+             self_closing: self.current_tag_self_closing.get(),
+             attrs: std::mem::take(&mut self.current_tag_attrs.borrow_mut()),
+             had_duplicate_attributes: self.current_tag_had_duplicate_attributes.get(),
+-        });
++        };
++        self.emit_tag(token)
++    }
+
+-        match self.process_token(token) {
++    fn emit_tag(&self, tag: Tag) -> ProcessResult<Sink::Handle> {
++        match self.process_token(TagToken(tag)) {
+             TokenSinkResult::Continue => ProcessResult::Continue,
+             TokenSinkResult::Plaintext => {
+                 self.state.set(states::Plaintext);
+@@ -716,51 +744,215 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+     // Run the state machine for a while.
+     // Return true if we should be immediately re-invoked
+     // (this just simplifies control flow vs. break / continue).
+-    #[allow(clippy::never_loop)]
++    #[inline]
+     fn step(&self, input: &BufferQueue) -> ProcessResult<Sink::Handle> {
+         if self.char_ref_tokenizer.borrow().is_some() {
+             return self.step_char_ref_tokenizer(input);
+         }
+
+         trace!("processing in state {:?}", self.state);
+-        match self.state.get() {
+-            // https://html.spec.whatwg.org/#data-state
+-            states::Data => loop {
++        if self.state.get() == states::Data {
++            return self.step_data(input);
++        }
++        self.step_non_data(input)
++    }
++
++    #[inline(never)]
++    #[allow(clippy::never_loop)]
++    fn step_data(&self, input: &BufferQueue) -> ProcessResult<Sink::Handle> {
++        // https://html.spec.whatwg.org/#data-state
++        loop {
+                 // Step 1. Consume the next input character:
+                 let set = small_char_set!('\r' '\0' '&' '<' '\n');
+
+-                #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
++                #[cfg(any(
++                    target_arch = "x86",
++                    target_arch = "x86_64",
++                    target_arch = "aarch64",
++                    all(target_arch = "wasm32", target_feature = "simd128")
++                ))]
+                 let set_result = if !(self.opts.exact_errors
+                     || self.reconsume.get()
+                     || self.ignore_lf.get())
+                     && Self::is_supported_simd_feature_detected()
+                 {
+-                    let front_buffer = input.peek_front_chunk_mut();
+-                    let Some(mut front_buffer) = front_buffer else {
++                    let Some(mut front_buffer) = input.pop_front() else {
+                         return ProcessResult::Suspend;
+                     };
++                    let mut last_start: Option<(u32, u32, bool)> = None;
++                    let mut cursor: usize = 0;
++
++                    let fallback = 'chunk: loop {
++                        if cursor >= front_buffer.len() {
++                            self.commit_last_start(&front_buffer, &mut last_start);
++                            break 'chunk None;
++                        }
++                        let first_byte = front_buffer.as_bytes()[cursor];
++                        if first_byte == b'<' {
++                            if let Some(outcome) = self.try_fast_parse_tag_at(&front_buffer, cursor)
++                            {
++                                match outcome {
++                                    FastTagOutcome::Consumed {
++                                        next_cursor,
++                                        extra_lines,
++                                        start_span,
++                                    } => {
++                                        cursor = next_cursor;
++                                        if extra_lines > 0 {
++                                            self.current_line
++                                                .set(self.current_line.get() + extra_lines);
++                                        }
++                                        if start_span.is_some() {
++                                            last_start = start_span;
++                                        }
++                                        continue;
++                                    },
++                                    FastTagOutcome::Tag(tag, tag_end, extra_lines) => {
++                                        cursor = tag_end;
++                                        if extra_lines > 0 {
++                                            self.current_line
++                                                .set(self.current_line.get() + extra_lines);
++                                        }
++                                        if tag.kind == StartTag {
++                                            last_start = None;
++                                            *self.last_start_tag_name.borrow_mut() =
++                                                Some(tag.name.clone());
++                                        }
++                                        let res = self.emit_tag(tag);
++                                        if matches!(res, ProcessResult::Continue)
++                                            && self.state.get() == states::Data
++                                            && !self.reconsume.get()
++                                            && !self.ignore_lf.get()
++                                        {
++                                            continue;
++                                        }
++                                        self.commit_last_start(&front_buffer, &mut last_start);
++                                        if cursor < front_buffer.len() {
++                                            if cursor > 0 {
++                                                front_buffer.pop_front(cursor as u32);
++                                            }
++                                            input.push_front(front_buffer);
++                                        }
++                                        return res;
++                                    },
++                                }
++                            }
++                            self.commit_last_start(&front_buffer, &mut last_start);
++                            front_buffer.pop_front((cursor + 1) as u32);
++                            if !front_buffer.is_empty() {
++                                input.push_front(front_buffer);
++                            }
++                            go!(self: to State::TagOpen);
++                        }
++
++                        if first_byte == b'&' {
++                            if cursor > 0 {
++                                self.commit_last_start(&front_buffer, &mut last_start);
++                                front_buffer.pop_front(cursor as u32);
++                                cursor = 0;
++                            }
++                            if let Some(first) =
++                                Self::decode_fast_semi_entity(front_buffer.as_bytes())
++                            {
++                                let mut out = StrTendril::new();
++                                self.coalesce_data_entities(&mut front_buffer, &mut out, first);
++                                self.sink
++                                    .process_text_slice(&out, self.current_line.get(), false);
++                                continue;
++                            }
++                            self.commit_last_start(&front_buffer, &mut last_start);
++                            input.push_front(front_buffer);
++                            break 'chunk self.pop_except_from(input, set);
++                        }
++
++                        if matches!(first_byte, b'\r' | b'\0') {
++                            self.commit_last_start(&front_buffer, &mut last_start);
++                            if cursor > 0 {
++                                front_buffer.pop_front(cursor as u32);
++                            }
++                            input.push_front(front_buffer);
++                            break 'chunk self.pop_except_from(input, set);
++                        }
+
+-                    // Special case: The fast path is not worth taking if the first character is already in the set,
+-                    // which is fairly common
+-                    let first_char = front_buffer
+-                        .chars()
+-                        .next()
+-                        .expect("Input buffers are never empty");
+-
+-                    if matches!(first_char, '\r' | '\0' | '&' | '<' | '\n') {
+-                        drop(front_buffer);
+-                        self.pop_except_from(input, set)
+-                    } else {
+                         // SAFETY:
+-                        // This CPU is guaranteed to support SIMD due to the is_supported_simd_feature_detected check above
+-                        let result = unsafe { self.data_state_simd_fast_path(&mut front_buffer) };
++                        // This CPU is guaranteed to support SIMD due to the
++                        // is_supported_simd_feature_detected check above.
++                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                        {
++                            let rest = &front_buffer.as_bytes()[cursor..];
++                            let (run, n_newlines, is_ascii) = Self::scan_data_slice_len(rest);
++                            if n_newlines > 0 {
++                                self.current_line.set(self.current_line.get() + n_newlines);
++                            }
++                            let text_end = cursor + run;
++                            if front_buffer.as_bytes().get(text_end) == Some(&b'&') {
++                                if let Some(first) = Self::decode_fast_semi_entity(
++                                    &front_buffer.as_bytes()[text_end..],
++                                ) {
++                                    self.commit_last_start(&front_buffer, &mut last_start);
++                                    let mut chars =
++                                        StrTendril::from_slice(&front_buffer[cursor..text_end]);
++                                    front_buffer.pop_front(text_end as u32);
++                                    cursor = 0;
++                                    self.coalesce_data_entities(
++                                        &mut front_buffer,
++                                        &mut chars,
++                                        first,
++                                    );
++                                    self.sink.process_text_slice(
++                                        &chars,
++                                        self.current_line.get(),
++                                        false,
++                                    );
++                                    continue;
++                                }
++                            }
++                            self.sink.process_text_slice(
++                                &front_buffer[cursor..text_end],
++                                self.current_line.get(),
++                                is_ascii,
++                            );
++                            cursor = text_end;
++                        }
+
+-                        if front_buffer.is_empty() {
+-                            drop(front_buffer);
+-                            input.pop_front();
++                        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++                        {
++                            if cursor > 0 {
++                                self.commit_last_start(&front_buffer, &mut last_start);
++                                front_buffer.pop_front(cursor as u32);
++                                cursor = 0;
++                            }
++                            match unsafe { self.data_state_simd_fast_path(&mut front_buffer) } {
++                                Some(SetResult::NotFromSet(mut chars)) => {
++                                    if front_buffer.as_bytes().first() == Some(&b'&') {
++                                        if let Some(first) =
++                                            Self::decode_fast_semi_entity(front_buffer.as_bytes())
++                                        {
++                                            self.coalesce_data_entities(
++                                                &mut front_buffer,
++                                                &mut chars,
++                                                first,
++                                            );
++                                        }
++                                    }
++                                    self.sink.process_text_slice(
++                                        &chars,
++                                        self.current_line.get(),
++                                        false,
++                                    );
++                                },
++                                Some(SetResult::FromSet(_)) | None => {
++                                    self.commit_last_start(&front_buffer, &mut last_start);
++                                    input.push_front(front_buffer);
++                                    break 'chunk self.pop_except_from(input, set);
++                                },
++                            }
+                         }
++                    };
+
+-                        result
++                    match fallback {
++                        Some(res) => Some(res),
++                        None => continue,
+                     }
+                 } else {
+                     self.pop_except_from(input, set)
+@@ -769,7 +961,8 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                 #[cfg(not(any(
+                     target_arch = "x86",
+                     target_arch = "x86_64",
+-                    target_arch = "aarch64"
++                    target_arch = "aarch64",
++                    all(target_arch = "wasm32", target_feature = "simd128")
+                 )))]
+                 let set_result = self.pop_except_from(input, set);
+
+@@ -799,7 +992,14 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                     FromSet(character) => self.emit_char(character),
+                     NotFromSet(characters) => self.emit_chars(characters),
+                 }
+-            },
++        }
++    }
++
++    #[inline(never)]
++    #[allow(clippy::never_loop)]
++    fn step_non_data(&self, input: &BufferQueue) -> ProcessResult<Sink::Handle> {
++        match self.state.get() {
++            states::Data => self.step_data(input),
+
+             // https://html.spec.whatwg.org/#rcdata-state
+             states::RawData(Rcdata) => loop {
+@@ -2885,7 +3085,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         }
+     }
+
+-    /// Checks for supported SIMD feature, which is now either SSE2 for x86/x86_64 or NEON for aarch64.
++    /// Checks for supported SIMD feature (SSE2, NEON, or wasm32 SIMD128).
+     fn is_supported_simd_feature_detected() -> bool {
+         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+         {
+@@ -2897,18 +3097,1040 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             std::arch::is_aarch64_feature_detected!("neon")
+         }
+
+-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        {
++            true
++        }
++
++        #[cfg(not(any(
++            target_arch = "x86",
++            target_arch = "x86_64",
++            target_arch = "aarch64",
++            all(target_arch = "wasm32", target_feature = "simd128")
++        )))]
+         false
+     }
+
+-    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[inline(always)]
++    fn load16(chunk: &[u8; 16]) -> core::arch::wasm32::v128 {
++        use core::arch::wasm32::u64x2;
++        let lo = u64::from_le_bytes([
++            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
++        ]);
++        let hi = u64::from_le_bytes([
++            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
++        ]);
++        u64x2(lo, hi)
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    /// Scans `bytes` for the first `<`, `&`, `\r`, or `\0`, returning `(len, n_newlines, is_ascii)`.
++    #[inline]
++    fn scan_data_slice_len(bytes: &[u8]) -> (usize, u64, bool) {
++        let mut n_newlines = 0u64;
++        let (simd_ascii, mut i) = {
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            {
++                use core::arch::wasm32::{
++                    i8x16_bitmask, i8x16_eq, i8x16_splat, u64x2, v128_any_true, v128_or,
++                };
++                let mut i = 0usize;
++                let lt = i8x16_splat(b'<' as i8);
++                let amp = i8x16_splat(b'&' as i8);
++                let cr = i8x16_splat(b'\r' as i8);
++                let zero = i8x16_splat(0);
++                let nl = i8x16_splat(b'\n' as i8);
++                let mut any_high = zero;
++                for chunk in bytes.chunks_exact(16) {
++                    let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
++                        break;
++                    };
++                    let lo = u64::from_le_bytes([
++                        arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7],
++                    ]);
++                    let hi = u64::from_le_bytes([
++                        arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15],
++                    ]);
++                    let v = u64x2(lo, hi);
++                    let stop = v128_or(
++                        v128_or(i8x16_eq(v, lt), i8x16_eq(v, amp)),
++                        v128_or(i8x16_eq(v, cr), i8x16_eq(v, zero)),
++                    );
++                    let stop_mask = i8x16_bitmask(stop);
++                    let eq_nl = i8x16_eq(v, nl);
++                    if stop_mask != 0 {
++                        let pos = stop_mask.trailing_zeros();
++                        let prefix_mask = (1u16 << pos) - 1;
++                        if v128_any_true(eq_nl) {
++                            let nl_bits = i8x16_bitmask(eq_nl);
++                            n_newlines += (nl_bits & prefix_mask).count_ones() as u64;
++                        }
++                        let is_ascii =
++                            i8x16_bitmask(any_high) == 0 && (i8x16_bitmask(v) & prefix_mask) == 0;
++                        return (i + pos as usize, n_newlines, is_ascii);
++                    }
++                    any_high = v128_or(any_high, v);
++                    if v128_any_true(eq_nl) {
++                        n_newlines += i8x16_bitmask(eq_nl).count_ones() as u64;
++                    }
++                    i += 16;
++                }
++                (i8x16_bitmask(any_high) == 0, i)
++            }
++            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++            {
++                (true, 0usize)
++            }
++        };
++        let mut tail_or = 0u8;
++        while i < bytes.len() {
++            let b = bytes[i];
++            if matches!(b, b'<' | b'&' | b'\r' | b'\0') {
++                break;
++            }
++            tail_or |= b;
++            if b == b'\n' {
++                n_newlines += 1;
++            }
++            i += 1;
++        }
++        (i, n_newlines, simd_ascii && tail_or < 0x80)
++    }
++
++    /// Scans a quoted attribute value for the first `quote`, `&`, or byte in `0x00..=0x0D`,
++    /// returning `(len, n_newlines, all_ascii)`. `all_ascii` is only tracked when `TRACK_ASCII`.
++    #[inline]
++    fn scan_quoted_slice_len<const TRACK_ASCII: bool>(
++        bytes: &[u8],
++        quote: u8,
++    ) -> (usize, u64, bool) {
++        let mut n_newlines = 0u64;
++        let (simd_ascii, mut i) = {
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            {
++                use core::arch::wasm32::{
++                    i8x16_bitmask, i8x16_eq, i8x16_splat, u8x16_le, v128_or,
++                };
++                let mut i = 0usize;
++                let mut all_ascii = true;
++                let q_mask = i8x16_splat(quote as i8);
++                let amp_mask = i8x16_splat(b'&' as i8);
++                let cr_mask = i8x16_splat(b'\r' as i8);
++                let mut any_high = i8x16_splat(0);
++                for chunk in bytes.chunks_exact(16) {
++                    let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
++                        break;
++                    };
++                    let v = Self::load16(arr);
++                    let stop = v128_or(
++                        v128_or(i8x16_eq(v, q_mask), i8x16_eq(v, amp_mask)),
++                        u8x16_le(v, cr_mask),
++                    );
++                    let stop_mask = i8x16_bitmask(stop);
++                    if stop_mask != 0 {
++                        let pos = stop_mask.trailing_zeros() as usize;
++                        if TRACK_ASCII && (i8x16_bitmask(v) & ((1u16 << pos) - 1)) != 0 {
++                            all_ascii = false;
++                        }
++                        i += pos;
++                        break;
++                    }
++                    if TRACK_ASCII {
++                        any_high = v128_or(any_high, v);
++                    }
++                    i += 16;
++                }
++                if TRACK_ASCII && i8x16_bitmask(any_high) != 0 {
++                    all_ascii = false;
++                }
++                (all_ascii, i)
++            }
++            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++            {
++                (true, 0usize)
++            }
++        };
++        let mut tail_or = 0u8;
++        while i < bytes.len() {
++            let b = bytes[i];
++            if b == quote || b == b'&' || b == b'\r' || b == b'\0' {
++                break;
++            }
++            tail_or |= b;
++            if b == b'\n' {
++                n_newlines += 1;
++            }
++            i += 1;
++        }
++        (i, n_newlines, !TRACK_ASCII || (simd_ascii && tail_or < 0x80))
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    /// Consumes a contiguous run of `;`-terminated entities and plain text from `front_buffer`,
++    /// starting at a decoded first entity `(c1, c2, consumed)` and appending to `out`, then pops
++    /// the total consumed prefix from `front_buffer` in a single `pop_front` call.
++    fn coalesce_data_entities(
++        &self,
++        front_buffer: &mut StrTendril,
++        out: &mut StrTendril,
++        first: (char, Option<char>, usize),
++    ) {
++        out.push_char(first.0);
++        if let Some(c2) = first.1 {
++            out.push_char(c2);
++        }
++        let mut p = first.2;
++        let mut extra_nl = 0u64;
++        {
++            let bytes = front_buffer.as_bytes();
++            while p < bytes.len() {
++                let b = bytes[p];
++                if b == b'&' {
++                    let Some((nc1, nc2, ncons)) = Self::decode_fast_semi_entity(&bytes[p..]) else {
++                        break;
++                    };
++                    out.push_char(nc1);
++                    if let Some(nc2) = nc2 {
++                        out.push_char(nc2);
++                    }
++                    p += ncons;
++                } else if matches!(b, b'<' | b'\r' | b'\0') {
++                    break;
++                } else {
++                    let (n, nl, _) = Self::scan_data_slice_len(&bytes[p..]);
++                    extra_nl += nl;
++                    out.push_slice(&front_buffer[p..p + n]);
++                    p += n;
++                }
++            }
++        }
++        if extra_nl > 0 {
++            self.current_line.set(self.current_line.get() + extra_nl);
++        }
++        front_buffer.pop_front(p as u32);
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    /// Decodes a complete `;`-terminated named or numeric character reference starting with `&`
++    /// at `bytes[0]`. Returns `Some((c1, c2, consumed))`, or `None` on any ambiguity, error
++    /// codepoint, or chunk boundary so callers fall back to `CharRefTokenizer` verbatim.
++    ///
++    /// Valid `;`-terminated references decode identically in Data and AttributeValue states.
++    #[inline]
++    fn decode_fast_semi_entity(bytes: &[u8]) -> Option<(char, Option<char>, usize)> {
++        if bytes.len() < 4 || bytes[0] != b'&' {
++            return None;
++        }
++        if bytes[1] == b'#' {
++            let (radix, mut i) = if bytes[2] == b'x' || bytes[2] == b'X' {
++                (16u32, 3usize)
++            } else {
++                (10u32, 2usize)
++            };
++            let start = i;
++            let limit = bytes.len().min(start + 16);
++            let mut num: u32 = 0;
++            while i < limit {
++                let b = bytes[i];
++                if b == b';' {
++                    if i == start {
++                        return None;
++                    }
++                    // Bail to `CharRefTokenizer` for NUL, controls, C1, surrogates, noncharacters,
++                    // and >U+10FFFF so parse-error tokens and replacements match upstream verbatim.
++                    if num == 0
++                        || (0x01..=0x08).contains(&num)
++                        || num == 0x0B
++                        || (0x0D..=0x1F).contains(&num)
++                        || (0x7F..=0x9F).contains(&num)
++                        || (0xD800..=0xDFFF).contains(&num)
++                        || (0xFDD0..=0xFDEF).contains(&num)
++                        || (num & 0xFFFE) == 0xFFFE
++                        || num > 0x10FFFF
++                    {
++                        return None;
++                    }
++                    return Some((char::from_u32(num)?, None, i + 1));
++                }
++                let digit = (b as char).to_digit(radix)?;
++                num = num.checked_mul(radix)?.checked_add(digit)?;
++                if num > 0x10FFFF {
++                    return None;
++                }
++                i += 1;
++            }
++            return None;
++        }
++
++        if !bytes[1].is_ascii_alphabetic() {
++            return None;
++        }
++        let limit = bytes.len().min(34);
++        let mut i = 2;
++        while i < limit {
++            let b = bytes[i];
++            if b == b';' {
++                let fast = match &bytes[1..i] {
++                    b"amp" => Some('&'),
++                    b"lt" => Some('<'),
++                    b"gt" => Some('>'),
++                    b"quot" => Some('"'),
++                    b"apos" => Some('\''),
++                    b"nbsp" => Some('\u{00A0}'),
++                    b"mdash" => Some('\u{2014}'),
++                    b"ndash" => Some('\u{2013}'),
++                    b"rsquo" => Some('\u{2019}'),
++                    b"lsquo" => Some('\u{2018}'),
++                    b"rdquo" => Some('\u{201D}'),
++                    b"ldquo" => Some('\u{201C}'),
++                    _ => None,
++                };
++                if let Some(ch) = fast {
++                    return Some((ch, None, i + 1));
++                }
++                // Semicolon-terminated keys in `NAMED_ENTITIES` are always maximal matches.
++                let key = std::str::from_utf8(&bytes[1..=i]).ok()?;
++                let &(c1, c2) = crate::data::NAMED_ENTITIES.get(key)?;
++                if c1 == 0 {
++                    return None;
++                }
++                let ch1 = char::from_u32(c1)?;
++                let ch2 = if c2 != 0 { Some(char::from_u32(c2)?) } else { None };
++                return Some((ch1, ch2, i + 1));
++            }
++            if !b.is_ascii_alphanumeric() {
++                return None;
++            }
++            i += 1;
++        }
++        None
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[cold]
++    #[inline(never)]
++    fn commit_last_start(&self, buf: &str, last_start: &mut Option<(u32, u32, bool)>) {
++        if let Some((s, e, has_upper)) = last_start.take() {
++            if let Some(name) = Self::intern_ascii_lower(buf, s as usize, e as usize, has_upper) {
++                *self.last_start_tag_name.borrow_mut() = Some(name);
++            }
++        }
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[inline]
++    fn intern_ascii_lower(
++        front_buffer: &str,
++        start: usize,
++        end: usize,
++        has_upper: bool,
++    ) -> Option<LocalName> {
++        let bytes = front_buffer.as_bytes().get(start..end)?;
++        if !has_upper {
++            let fast = match bytes.len() {
++                1 => match bytes[0] {
++                    b'a' => Some(local_name!("a")),
++                    b'p' => Some(local_name!("p")),
++                    b'b' => Some(local_name!("b")),
++                    b'i' => Some(local_name!("i")),
++                    b'd' => Some(local_name!("d")),
++                    _ => None,
++                },
++                2 => match bytes {
++                    b"id" => Some(local_name!("id")),
++                    b"li" => Some(local_name!("li")),
++                    b"td" => Some(local_name!("td")),
++                    b"tr" => Some(local_name!("tr")),
++                    b"th" => Some(local_name!("th")),
++                    b"em" => Some(local_name!("em")),
++                    b"br" => Some(local_name!("br")),
++                    b"ul" => Some(local_name!("ul")),
++                    b"ol" => Some(local_name!("ol")),
++                    b"h1" => Some(local_name!("h1")),
++                    b"h2" => Some(local_name!("h2")),
++                    b"h3" => Some(local_name!("h3")),
++                    b"h4" => Some(local_name!("h4")),
++                    b"dd" => Some(local_name!("dd")),
++                    b"dt" => Some(local_name!("dt")),
++                    b"dl" => Some(local_name!("dl")),
++                    _ => None,
++                },
++                3 => match bytes {
++                    b"div" => Some(local_name!("div")),
++                    b"var" => Some(local_name!("var")),
++                    b"dfn" => Some(local_name!("dfn")),
++                    b"img" => Some(local_name!("img")),
++                    b"svg" => Some(local_name!("svg")),
++                    b"src" => Some(local_name!("src")),
++                    b"alt" => Some(local_name!("alt")),
++                    b"rel" => Some(local_name!("rel")),
++                    b"pre" => Some(local_name!("pre")),
++                    b"sub" => Some(local_name!("sub")),
++                    b"sup" => Some(local_name!("sup")),
++                    _ => None,
++                },
++                4 => match bytes {
++                    b"span" => Some(local_name!("span")),
++                    b"code" => Some(local_name!("code")),
++                    b"href" => Some(local_name!("href")),
++                    b"name" => Some(local_name!("name")),
++                    b"type" => Some(local_name!("type")),
++                    b"role" => Some(local_name!("role")),
++                    b"path" => Some(local_name!("path")),
++                    b"meta" => Some(local_name!("meta")),
++                    b"link" => Some(local_name!("link")),
++                    _ => None,
++                },
++                5 => match bytes {
++                    b"class" => Some(local_name!("class")),
++                    b"style" => Some(local_name!("style")),
++                    b"width" => Some(local_name!("width")),
++                    b"title" => Some(local_name!("title")),
++                    b"value" => Some(local_name!("value")),
++                    b"table" => Some(local_name!("table")),
++                    b"tbody" => Some(local_name!("tbody")),
++                    b"input" => Some(local_name!("input")),
++                    b"label" => Some(local_name!("label")),
++                    _ => None,
++                },
++                6 => match bytes {
++                    b"height" => Some(local_name!("height")),
++                    b"target" => Some(local_name!("target")),
++                    b"button" => Some(local_name!("button")),
++                    b"strong" => Some(local_name!("strong")),
++                    b"script" => Some(local_name!("script")),
++                    _ => None,
++                },
++                7 => match bytes {
++                    b"section" => Some(local_name!("section")),
++                    b"article" => Some(local_name!("article")),
++                    b"colspan" => Some(local_name!("colspan")),
++                    _ => None,
++                },
++                _ => None,
++            };
++            return match fast {
++                Some(atom) => Some(atom),
++                None => Some(LocalName::from(front_buffer.get(start..end)?)),
++            };
++        }
++        if bytes.len() > 64 {
++            return None;
++        }
++        let mut buf = [0u8; 64];
++        for (dst, &b) in buf[..bytes.len()].iter_mut().zip(bytes) {
++            *dst = b.to_ascii_lowercase();
++        }
++        let lower = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
++        Some(LocalName::from(lower))
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[cold]
++    #[inline(never)]
++    fn build_tag_from_spans(
++        front_buffer: &StrTendril,
++        name_start: usize,
++        name_end: usize,
++        tag_has_upper: bool,
++        attr_spans: &[(u32, u32, u32, u32, bool, bool)],
++        self_closing: bool,
++    ) -> Option<Tag> {
++        let name = Self::intern_ascii_lower(front_buffer, name_start, name_end, tag_has_upper)?;
++        let mut attrs = Vec::with_capacity(attr_spans.len());
++        for &(ns, ne, vs, ve, has_upper, has_entity) in attr_spans {
++            let (ns, ne, vs, ve) = (ns as usize, ne as usize, vs as usize, ve as usize);
++            let attr_name = Self::intern_ascii_lower(front_buffer, ns, ne, has_upper)?;
++            let value = if ve <= vs {
++                StrTendril::new()
++            } else if !has_entity {
++                StrTendril::from_slice(front_buffer.get(vs..ve)?)
++            } else {
++                Self::decode_attr_entities(front_buffer, vs, ve)?
++            };
++            attrs.push(Attribute {
++                name: QualName::new(None, ns!(), attr_name),
++                value,
++            });
++        }
++        Some(Tag {
++            kind: StartTag,
++            name,
++            self_closing,
++            attrs,
++            had_duplicate_attributes: false,
++        })
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[cold]
++    #[inline(never)]
++    fn build_tag_from_interned(
++        front_buffer: &StrTendril,
++        name: LocalName,
++        fast_attrs: &mut [(LocalName, u32, u32)],
++        self_closing: bool,
++    ) -> Tag {
++        let mut attrs = Vec::with_capacity(fast_attrs.len());
++        for (attr_name, vs, ve) in fast_attrs.iter_mut() {
++            let (vs, ve) = (*vs as usize, *ve as usize);
++            let value = if ve <= vs {
++                StrTendril::new()
++            } else {
++                StrTendril::from_slice(front_buffer.get(vs..ve).unwrap_or(""))
++            };
++            attrs.push(Attribute {
++                name: QualName::new(None, ns!(), mem::take(attr_name)),
++                value,
++            });
++        }
++        Tag {
++            kind: StartTag,
++            name,
++            self_closing,
++            attrs,
++            had_duplicate_attributes: false,
++        }
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[inline]
++    fn decode_attr_entities(front_buffer: &StrTendril, vs: usize, ve: usize) -> Option<StrTendril> {
++        let bytes = front_buffer.as_bytes();
++        let mut out = StrTendril::with_capacity((ve - vs) as u32);
++        let mut p = vs;
++        let mut seg = vs;
++        while p < ve {
++            if bytes[p] == b'&' {
++                if p > seg {
++                    out.push_slice(&front_buffer[seg..p]);
++                }
++                let (c1, c2, consumed) = Self::decode_fast_semi_entity(&bytes[p..ve])?;
++                out.push_char(c1);
++                if let Some(c2) = c2 {
++                    out.push_char(c2);
++                }
++                p += consumed;
++                seg = p;
++            } else {
++                p += 1;
++            }
++        }
++        if ve > seg {
++            out.push_slice(&front_buffer[seg..ve]);
++        }
++        Some(out)
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    /// Parses a complete well-formed ASCII tag starting with `<` at byte offset `start` in
++    /// `front_buffer`, without mutating `front_buffer`.
++    /// Returns `Some((tag, next_cursor, extra_lines))`, or `None` on any parse error, non-fast
++    /// entity, `\r`, duplicate attribute, or chunk boundary so the caller falls back to the exact
++    /// state machine.
++    fn try_fast_parse_tag_at(
++        &self,
++        front_buffer: &StrTendril,
++        start: usize,
++    ) -> Option<FastTagOutcome> {
++        // 0 = stop, 1 = lowercase/digit/`-`, 2 = uppercase ASCII letter.
++        const TAG_CHAR: [u8; 256] = {
++            let mut t = [0u8; 256];
++            let mut b = b'a';
++            while b <= b'z' {
++                t[b as usize] = 1;
++                b += 1;
++            }
++            let mut b = b'0';
++            while b <= b'9' {
++                t[b as usize] = 1;
++                b += 1;
++            }
++            t[b'-' as usize] = 1;
++            let mut b = b'A';
++            while b <= b'Z' {
++                t[b as usize] = 2;
++                b += 1;
++            }
++            t
++        };
++
++        let bytes = front_buffer.as_bytes();
++        if bytes.len() - start < 3 {
++            return None;
++        }
++
++        // End tag fast path: `</[A-Za-z][A-Za-z0-9-]*>`
++        if bytes[start + 1] == b'/' {
++            let b2 = bytes[start + 2];
++            if !b2.is_ascii_alphabetic() {
++                return None;
++            }
++            let mut has_upper = b2.is_ascii_uppercase();
++            let mut end = start + 3;
++            while end < bytes.len() {
++                match TAG_CHAR[bytes[end] as usize] {
++                    1 => end += 1,
++                    2 => {
++                        has_upper = true;
++                        end += 1;
++                    },
++                    _ => break,
++                }
++            }
++            if end >= bytes.len() || bytes[end] != b'>' {
++                return None;
++            }
++            if !has_upper && self.sink.try_pop_end_tag(&bytes[start + 2..end]) {
++                return Some(FastTagOutcome::Consumed {
++                    next_cursor: end + 1,
++                    extra_lines: 0,
++                    start_span: None,
++                });
++            }
++            let name = Self::intern_ascii_lower(front_buffer, start + 2, end, has_upper)?;
++            return Some(FastTagOutcome::Tag(
++                Tag {
++                    kind: EndTag,
++                    name,
++                    self_closing: false,
++                    attrs: Vec::new(),
++                    had_duplicate_attributes: false,
++                },
++                end + 1,
++                0,
++            ));
++        }
++
++        // Start tag fast path: `<[A-Za-z][A-Za-z0-9-]* ...>`
++        let b1 = bytes[start + 1];
++        if !b1.is_ascii_alphabetic() {
++            return None;
++        }
++        let mut tag_has_upper = b1.is_ascii_uppercase();
++        let mut name_end = start + 2;
++        while name_end < bytes.len() {
++            match TAG_CHAR[bytes[name_end] as usize] {
++                1 => name_end += 1,
++                2 => {
++                    tag_has_upper = true;
++                    name_end += 1;
++                },
++                _ => break,
++            }
++        }
++        if name_end >= bytes.len() {
++            return None;
++        }
++
++        // Zero-attribute start tag (`<p>`, `<div>`, `<br/>`).
++        let after_name = bytes[name_end];
++        if after_name == b'>' || after_name == b'/' {
++            let self_closing = after_name == b'/';
++            let tag_end = if self_closing {
++                if bytes.get(name_end + 1) != Some(&b'>') {
++                    return None;
++                }
++                name_end + 2
++            } else {
++                name_end + 1
++            };
++            let name_bytes = &bytes[start + 1..name_end];
++            if Sink::USE_RAW_START_TAG
++                && self.sink.try_process_fast_start_tag_raw(
++                    name_bytes,
++                    tag_has_upper,
++                    bytes,
++                    &[],
++                    true,
++                    self_closing,
++                )
++            {
++                return Some(FastTagOutcome::Consumed {
++                    next_cursor: tag_end,
++                    extra_lines: 0,
++                    start_span: Some(((start + 1) as u32, name_end as u32, tag_has_upper)),
++                });
++            }
++            let name = Self::intern_ascii_lower(front_buffer, start + 1, name_end, tag_has_upper)?;
++            if !Sink::USE_RAW_START_TAG
++                && self
++                    .sink
++                    .try_process_fast_start_tag(&name, front_buffer, &mut [], self_closing)
++            {
++                return Some(FastTagOutcome::Consumed {
++                    next_cursor: tag_end,
++                    extra_lines: 0,
++                    start_span: Some(((start + 1) as u32, name_end as u32, tag_has_upper)),
++                });
++            }
++            return Some(FastTagOutcome::Tag(
++                Tag {
++                    kind: StartTag,
++                    name,
++                    self_closing,
++                    attrs: Vec::new(),
++                    had_duplicate_attributes: false,
++                },
++                tag_end,
++                0,
++            ));
++        }
++        if !matches!(after_name, b' ' | b'\t' | b'\n' | b'\x0C') {
++            return None;
++        }
++
++        const MAX_FAST_ATTRS: usize = 16;
++        // 0 = stop, 1 = lowercase/digit/`-`/`_`/`:`, 2 = uppercase ASCII letter.
++        const ATTR_CHAR: [u8; 256] = {
++            let mut t = TAG_CHAR;
++            t[b'_' as usize] = 1;
++            t[b':' as usize] = 1;
++            t
++        };
++
++        // Pre-scan attributes into a reusable scratch Vec so any bailout leaves `front_buffer`
++        // untouched and avoids allocating `Vec<Attribute>`.
++        // Tuple: `(name_start, name_end, val_start, val_end, name_has_upper, val_has_entity)`.
++        let mut attr_spans = self.fast_attr_spans.borrow_mut();
++        attr_spans.clear();
++        let mut i = name_end;
++        let mut extra_lines = 0u64;
++        let mut any_has_entity = false;
++        let mut all_vals_ascii = true;
++        let self_closing;
++        let tag_end;
++
++        loop {
++            if i < bytes.len() && bytes[i] == b' ' {
++                i += 1;
++            }
++            while i < bytes.len() {
++                match bytes[i] {
++                    b' ' | b'\t' | b'\x0C' => i += 1,
++                    b'\n' => {
++                        extra_lines += 1;
++                        i += 1;
++                    },
++                    _ => break,
++                }
++            }
++            if i >= bytes.len() {
++                return None;
++            }
++            if bytes[i] == b'>' {
++                self_closing = false;
++                tag_end = i + 1;
++                break;
++            }
++            if bytes[i] == b'/' {
++                if bytes.get(i + 1) != Some(&b'>') {
++                    return None;
++                }
++                self_closing = true;
++                tag_end = i + 2;
++                break;
++            }
++            if attr_spans.len() >= MAX_FAST_ATTRS {
++                return None;
++            }
++
++            let attr_start = i;
++            let mut attr_has_upper = false;
++            while i < bytes.len() {
++                match ATTR_CHAR[bytes[i] as usize] {
++                    1 => i += 1,
++                    2 => {
++                        attr_has_upper = true;
++                        i += 1;
++                    },
++                    _ => break,
++                }
++            }
++            let attr_end = i;
++            if attr_end == attr_start || i >= bytes.len() {
++                return None;
++            }
++
++            if bytes[i] != b'=' {
++                while i < bytes.len() {
++                    match bytes[i] {
++                        b' ' | b'\t' | b'\x0C' => i += 1,
++                        b'\n' => {
++                            extra_lines += 1;
++                            i += 1;
++                        },
++                        _ => break,
++                    }
++                }
++                if i >= bytes.len() {
++                    return None;
++                }
++            }
++
++            let mut val_has_entity = false;
++            let (val_start, val_end) = if bytes[i] == b'=' {
++                i += 1;
++                if i >= bytes.len() {
++                    return None;
++                }
++                let mut quote = bytes[i];
++                if quote != b'"' && quote != b'\'' {
++                    while i < bytes.len() {
++                        match bytes[i] {
++                            b' ' | b'\t' | b'\x0C' => i += 1,
++                            b'\n' => {
++                                extra_lines += 1;
++                                i += 1;
++                            },
++                            _ => break,
++                        }
++                    }
++                    if i >= bytes.len() {
++                        return None;
++                    }
++                    quote = bytes[i];
++                }
++                if quote == b'"' || quote == b'\'' {
++                    i += 1;
++                    let vs = i;
++                    loop {
++                        let (run, n_lines, is_ascii) =
++                            Self::scan_quoted_slice_len::<true>(&bytes[i..], quote);
++                        i += run;
++                        extra_lines += n_lines;
++                        if !is_ascii {
++                            all_vals_ascii = false;
++                        }
++                        if i >= bytes.len() {
++                            return None;
++                        }
++                        if bytes[i] == quote {
++                            break;
++                        }
++                        if matches!(bytes[i], b'\r' | b'\0') {
++                            return None;
++                        }
++                        // `bytes[i] == b'&'`: allow valid `;`-terminated entities without bailing out.
++                        let (_, _, consumed) = Self::decode_fast_semi_entity(&bytes[i..])?;
++                        val_has_entity = true;
++                        i += consumed;
++                    }
++                    let ve = i;
++                    i += 1; // closing quote
++                    if i >= bytes.len()
++                        || !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\x0C' | b'/' | b'>')
++                    {
++                        return None;
++                    }
++                    (vs, ve)
++                } else {
++                    // Unquoted attribute value (`href=#foo`, `colspan=2`): bail on any HTML5
++                    // parse-error char, entity `&`, `\r`, `\0`, or empty value (`>`).
++                    let vs = i;
++                    while i < bytes.len() {
++                        let b = bytes[i];
++                        if b <= b' ' || matches!(b, b'>' | b'"' | b'\'' | b'<' | b'=' | b'`' | b'&') {
++                            break;
++                        }
++                        if Sink::USE_RAW_START_TAG && b >= 0x80 {
++                            all_vals_ascii = false;
++                        }
++                        i += 1;
++                    }
++                    if i == vs || i >= bytes.len() {
++                        return None;
++                    }
++                    if !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\x0C' | b'>') {
++                        return None;
++                    }
++                    (vs, i)
++                }
++            } else if matches!(bytes[i], b'/' | b'>')
++                || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\x0C')
++            {
++                (0, 0)
++            } else {
++                return None;
++            };
++
++            // Reject duplicate attributes (fall back to state machine for error/flag parity).
++            let new_len = attr_end - attr_start;
++            let new_name = &bytes[attr_start..attr_end];
++            for &(prev_s, prev_e, _, _, prev_upper, _) in attr_spans.iter() {
++                if (prev_e - prev_s) as usize == new_len {
++                    let prev_name = &bytes[prev_s as usize..prev_e as usize];
++                    if (!attr_has_upper && !prev_upper && prev_name == new_name)
++                        || prev_name.eq_ignore_ascii_case(new_name)
++                    {
++                        return None;
++                    }
++                }
++            }
++            any_has_entity |= val_has_entity;
++            attr_spans.push((
++                attr_start as u32,
++                attr_end as u32,
++                val_start as u32,
++                val_end as u32,
++                attr_has_upper,
++                val_has_entity,
++            ));
++        }
++
++        let name_bytes = &bytes[start + 1..name_end];
++        if !any_has_entity {
++            if Sink::USE_RAW_START_TAG {
++                if self.sink.try_process_fast_start_tag_raw(
++                    name_bytes,
++                    tag_has_upper,
++                    bytes,
++                    &attr_spans,
++                    all_vals_ascii,
++                    self_closing,
++                ) {
++                    return Some(FastTagOutcome::Consumed {
++                        next_cursor: tag_end,
++                        extra_lines,
++                        start_span: Some(((start + 1) as u32, name_end as u32, tag_has_upper)),
++                    });
++                }
++                let tag = Self::build_tag_from_spans(
++                    front_buffer,
++                    start + 1,
++                    name_end,
++                    tag_has_upper,
++                    &attr_spans,
++                    self_closing,
++                )?;
++                return Some(FastTagOutcome::Tag(tag, tag_end, extra_lines));
++            }
++            let name = Self::intern_ascii_lower(front_buffer, start + 1, name_end, tag_has_upper)?;
++            if attr_spans.len() == 1 {
++                let (ns, ne, vs, ve, has_upper, _) = attr_spans[0];
++                drop(attr_spans);
++                let attr_name =
++                    Self::intern_ascii_lower(front_buffer, ns as usize, ne as usize, has_upper)?;
++                let mut one = [(attr_name, vs, ve)];
++                if self
++                    .sink
++                    .try_process_fast_start_tag(&name, front_buffer, &mut one, self_closing)
++                {
++                    return Some(FastTagOutcome::Consumed {
++                        next_cursor: tag_end,
++                        extra_lines,
++                        start_span: Some(((start + 1) as u32, name_end as u32, tag_has_upper)),
++                    });
++                }
++                let tag = Self::build_tag_from_interned(front_buffer, name, &mut one, self_closing);
++                return Some(FastTagOutcome::Tag(tag, tag_end, extra_lines));
++            }
++            let mut fast_attrs = self.fast_attrs_buf.take();
++            fast_attrs.clear();
++            if fast_attrs.capacity() < attr_spans.len() {
++                fast_attrs.reserve(attr_spans.len());
++            }
++            for &(ns, ne, vs, ve, has_upper, _) in attr_spans.iter() {
++                let Some(attr_name) =
++                    Self::intern_ascii_lower(front_buffer, ns as usize, ne as usize, has_upper)
++                else {
++                    fast_attrs.clear();
++                    self.fast_attrs_buf.set(fast_attrs);
++                    return None;
++                };
++                fast_attrs.push((attr_name, vs, ve));
++            }
++            drop(attr_spans);
++            if self.sink.try_process_fast_start_tag(
++                &name,
++                front_buffer,
++                &mut fast_attrs,
++                self_closing,
++            ) {
++                fast_attrs.clear();
++                self.fast_attrs_buf.set(fast_attrs);
++                return Some(FastTagOutcome::Consumed {
++                    next_cursor: tag_end,
++                    extra_lines,
++                    start_span: Some(((start + 1) as u32, name_end as u32, tag_has_upper)),
++                });
++            }
++            let tag =
++                Self::build_tag_from_interned(front_buffer, name, &mut fast_attrs, self_closing);
++            fast_attrs.clear();
++            self.fast_attrs_buf.set(fast_attrs);
++            return Some(FastTagOutcome::Tag(tag, tag_end, extra_lines));
++        }
++
++        let tag = Self::build_tag_from_spans(
++            front_buffer,
++            start + 1,
++            name_end,
++            tag_has_upper,
++            &attr_spans,
++            self_closing,
++        )?;
++        Some(FastTagOutcome::Tag(tag, tag_end, extra_lines))
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64"
++    ))]
+     /// Implements the [data state] with SIMD instructions.
+-    /// Calls SSE2- or NEON-specific function for chunks and processes any remaining bytes.
++    /// Calls SSE2- or NEON-specific function for chunks and processes remaining bytes.
+     ///
+     /// The algorithm implemented is the naive SIMD approach described [here].
+     ///
+     /// ### SAFETY:
+-    /// Calling this function on a CPU that supports neither SSE2 nor NEON causes undefined behaviour.
++    /// Calling this function on a CPU that does not support the selected SIMD feature causes UB.
+     ///
+     /// [data state]: https://html.spec.whatwg.org/#data-state
+     /// [here]: https://lemire.me/blog/2024/06/08/scan-html-faster-with-simd-instructions-chrome-edition/
+diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
+index 803a398..58db924 100644
+--- a/src/tree_builder/mod.rs
++++ b/src/tree_builder/mod.rs
+@@ -14,6 +14,52 @@ pub use crate::interface::{AppendNode, AppendText, Attribute, NodeOrText};
+ pub use crate::interface::{LimitedQuirks, NoQuirks, Quirks, QuirksMode};
+ pub use markup5ever::interface::tree_builder::create_element_with_flags;
+
++/// Optional zero-copy fast-path hooks for [`TreeSink`] implementations.
++///
++/// Implementing `FastTreeSink` with an empty `impl` preserves standard [`TreeSink`] behavior;
++/// overriding the methods lets sinks consume `&str` slices directly without `StrTendril`
++/// refcount churn or separate `create_element` + `append` borrows.
++pub trait FastTreeSink: TreeSink {
++    /// When `true`, `clone_element_attrs` can reconstruct a formatting element's attributes from
++    /// its DOM handle, letting well-formed formatting pairs skip `Tag`/`Vec<Attribute>` cloning.
++    const SUPPORTS_DEFERRED_FMT_ATTRS: bool = false;
++
++    #[inline]
++    fn clone_element_attrs(&self, _handle: &Self::Handle) -> Vec<Attribute> {
++        Vec::new()
++    }
++
++    #[inline]
++    fn append_text_slice(&self, parent: &Self::Handle, text: &str, _known_ascii: bool) {
++        self.append(parent, AppendText(StrTendril::from_slice(text)));
++    }
++
++    #[inline]
++    fn create_and_append_element_slices(
++        &self,
++        parent: &Self::Handle,
++        name: QualName,
++        buf: &str,
++        attrs: &mut [(LocalName, u32, u32)],
++        flags: ElementFlags,
++    ) -> Self::Handle {
++        let mut attr_vec = Vec::with_capacity(attrs.len());
++        for (local, vs, ve) in attrs.iter_mut() {
++            attr_vec.push(Attribute {
++                name: QualName::new(None, ns!(), std::mem::take(local)),
++                value: if *ve <= *vs {
++                    StrTendril::new()
++                } else {
++                    StrTendril::from_slice(&buf[*vs as usize..*ve as usize])
++                },
++            });
++        }
++        let elem = self.create_element(name, attr_vec, flags);
++        self.append(parent, AppendNode(elem.clone()));
++        elem
++    }
++}
++
+ use self::types::*;
+
+ use crate::tendril::StrTendril;
+@@ -25,7 +71,6 @@ use crate::tokenizer::{Doctype, EndTag, StartTag, Tag, TokenSink, TokenSinkResul
+
+ use std::borrow::Cow::{self, Borrowed};
+ use std::cell::{Cell, Ref, RefCell};
+-use std::collections::VecDeque;
+ use std::iter::{Enumerate, Rev};
+ use std::{fmt, slice};
+
+@@ -123,6 +168,14 @@ pub struct TreeBuilder<Handle, Sink> {
+     /// Frameset-ok flag.
+     frameset_ok: Cell<bool>,
+
++    /// Conservative upper bound on open HTML `<p>` elements in `open_elems`.
++    /// When `0`, `close_p_element_in_button_scope` returns without scanning the stack.
++    open_p_count: Cell<u32>,
++
++    /// Conservative upper bound on open foreign (non-HTML) elements in `open_elems` (plus
++    /// a non-HTML fragment `context_elem`). When `0`, `is_foreign` returns `false` in O(1).
++    open_foreign_count: Cell<u32>,
++
+     /// Ignore a following U+000A LINE FEED?
+     ignore_lf: Cell<bool>,
+
+@@ -134,6 +187,10 @@ pub struct TreeBuilder<Handle, Sink> {
+
+     /// Track current line
+     current_line: Cell<u64>,
++
++    /// Set whenever a `FormatEntry::DeferredElement` is pushed so `materialize_active_formatting`
++    /// returns in O(1) when no deferred entries exist.
++    deferred_fmt: Cell<bool>,
+     // WARNING: If you add new fields that contain Handles, you
+     // must add them to trace_handles() below to preserve memory
+     // safety!
+@@ -144,7 +201,7 @@ pub struct TreeBuilder<Handle, Sink> {
+ impl<Handle, Sink> TreeBuilder<Handle, Sink>
+ where
+     Handle: Clone,
+-    Sink: TreeSink<Handle = Handle>,
++    Sink: FastTreeSink<Handle = Handle>,
+ {
+     /// Create a new tree builder which sends tree modifications to a particular `TreeSink`.
+     ///
+@@ -165,10 +222,13 @@ where
+             head_elem: Default::default(),
+             form_elem: Default::default(),
+             frameset_ok: Cell::new(true),
++            open_p_count: Cell::new(0),
++            open_foreign_count: Cell::new(0),
+             ignore_lf: Default::default(),
+             foster_parenting: Default::default(),
+             context_elem: Default::default(),
+             current_line: Cell::new(1),
++            deferred_fmt: Cell::new(false),
+         }
+     }
+
+@@ -183,6 +243,7 @@ where
+         opts: TreeBuilderOpts,
+     ) -> TreeBuilder<Handle, Sink> {
+         let doc_handle = sink.get_document();
++        let context_is_foreign = *sink.elem_name(&context_elem).ns() != ns!(html);
+         let context_is_template =
+             sink.elem_name(&context_elem).expanded() == expanded_name!(html "template");
+         let template_modes = if context_is_template {
+@@ -205,10 +266,13 @@ where
+             head_elem: Default::default(),
+             form_elem: RefCell::new(form_elem),
+             frameset_ok: Cell::new(true),
++            open_p_count: Cell::new(0),
++            open_foreign_count: Cell::new(u32::from(context_is_foreign)),
+             ignore_lf: Default::default(),
+             foster_parenting: Default::default(),
+             context_elem: RefCell::new(Some(context_elem)),
+             current_line: Cell::new(1),
++            deferred_fmt: Cell::new(false),
+         };
+
+         // https://html.spec.whatwg.org/multipage/#parsing-html-fragments
+@@ -273,8 +337,11 @@ where
+         }
+
+         for e in &*self.active_formatting.borrow() {
+-            if let FormatEntry::Element(handle, _) = e {
+-                tracer.trace_handle(handle);
++            match e {
++                FormatEntry::Element(handle, _) | FormatEntry::DeferredElement(handle, _) => {
++                    tracer.trace_handle(handle);
++                },
++                FormatEntry::Marker => {},
+             }
+         }
+
+@@ -307,7 +374,7 @@ where
+         for entry in self.active_formatting.borrow().iter() {
+             match entry {
+                 &FormatEntry::Marker => print!(" Marker"),
+-                FormatEntry::Element(h, _) => {
++                FormatEntry::Element(h, _) | FormatEntry::DeferredElement(h, _) => {
+                     let name = self.sink.elem_name(h);
+                     match *name.ns() {
+                         ns!(html) => print!(" {}", name.local_name()),
+@@ -330,9 +397,9 @@ where
+     }
+
+     fn process_to_completion(&self, mut token: Token) -> TokenSinkResult<Handle> {
+-        // Queue of additional tokens yet to be processed.
+-        // This stays empty in the common case where we don't split whitespace.
+-        let mut more_tokens = VecDeque::new();
++        // Remainder from a `SplitWhitespace` step; at most one exists because the emitted first
++        // half is always `Whitespace` or `NotWhitespace` and finishes before the tail runs.
++        let mut pending_split: Option<StrTendril> = None;
+
+         loop {
+             let should_have_acknowledged_self_closing_flag = matches!(
+@@ -355,16 +422,16 @@ where
+                         self.sink
+                             .parse_error(Borrowed("Unacknowledged self-closing tag"));
+                     }
+-                    let Some(new_token) = more_tokens.pop_front() else {
++                    let Some(rest) = pending_split.take() else {
+                         return tokenizer::TokenSinkResult::Continue;
+                     };
+-                    token = new_token;
++                    token = Token::Characters(SplitStatus::NotSplit, rest);
+                 },
+                 ProcessResult::DoneAckSelfClosing => {
+-                    let Some(new_token) = more_tokens.pop_front() else {
++                    let Some(rest) = pending_split.take() else {
+                         return tokenizer::TokenSinkResult::Continue;
+                     };
+-                    token = new_token;
++                    token = Token::Characters(SplitStatus::NotSplit, rest);
+                 },
+                 ProcessResult::Reprocess(m, t) => {
+                     self.mode.set(m);
+@@ -386,19 +453,20 @@ where
+                     token = Token::Characters(status, first);
+
+                     if buf.len32() > 0 {
+-                        more_tokens.push_back(Token::Characters(SplitStatus::NotSplit, buf));
++                        debug_assert!(pending_split.is_none());
++                        pending_split = Some(buf);
+                     }
+                 },
+                 ProcessResult::Script(node) => {
+-                    assert!(more_tokens.is_empty());
++                    assert!(pending_split.is_none());
+                     return tokenizer::TokenSinkResult::Script(node);
+                 },
+                 ProcessResult::ToPlaintext => {
+-                    assert!(more_tokens.is_empty());
++                    assert!(pending_split.is_none());
+                     return tokenizer::TokenSinkResult::Plaintext;
+                 },
+                 ProcessResult::ToRawData(k) => {
+-                    assert!(more_tokens.is_empty());
++                    assert!(pending_split.is_none());
+                     return tokenizer::TokenSinkResult::RawData(k);
+                 },
+                 ProcessResult::EncodingIndicator(encoding) => {
+@@ -465,17 +533,41 @@ where
+                 .append_based_on_parent_node(&element, &prev_element, child),
+         }
+     }
++
++    /// Reconstructs active formatting elements, updates `frameset_ok`, and appends `text` to the
++    /// current node when no foreign or foster-parenting context is active. Returns `false` when
++    /// the caller must fall back to the general token path.
++    #[inline]
++    fn append_text_fast(&self, text: &str, known_ascii: bool) -> bool {
++        if self.open_foreign_count.get() != 0 || self.foster_parenting.get() {
++            return false;
++        }
++        self.reconstruct_active_formatting_elements();
++        if self.frameset_ok.get() && rules::any_not_whitespace(text) {
++            self.frameset_ok.set(false);
++        }
++        let open = self.open_elems.borrow();
++        let Some(top) = open.last() else {
++            return false;
++        };
++        if *self.sink.elem_name(top).local_name() == local_name!("template") {
++            return false;
++        }
++        self.sink.append_text_slice(top, text, known_ascii);
++        true
++    }
+ }
+
+ impl<Handle, Sink> TokenSink for TreeBuilder<Handle, Sink>
+ where
+     Handle: Clone,
+-    Sink: TreeSink<Handle = Handle>,
++    Sink: FastTreeSink<Handle = Handle>,
+ {
+     type Handle = Handle;
+
+     fn process_token(&self, token: tokenizer::Token, line_number: u64) -> TokenSinkResult<Handle> {
+         if line_number != self.current_line.get() {
++            self.current_line.set(line_number);
+             self.sink.set_current_line(line_number);
+         }
+         let ignore_lf = self.ignore_lf.take();
+@@ -524,7 +616,7 @@ where
+                 }
+             },
+
+-            tokenizer::TagToken(x) => Token::Tag(x),
++            tokenizer::TagToken(tag) => Token::Tag(tag),
+             tokenizer::CommentToken(x) => Token::Comment(x),
+             tokenizer::NullCharacterToken => Token::NullCharacter,
+             tokenizer::EOFToken => Token::Eof,
+@@ -536,6 +628,9 @@ where
+                 if x.is_empty() {
+                     return tokenizer::TokenSinkResult::Continue;
+                 }
++                if self.mode.get() == InsertionMode::InBody && self.append_text_fast(&x, false) {
++                    return tokenizer::TokenSinkResult::Continue;
++                }
+                 Token::Characters(SplitStatus::NotSplit, x)
+             },
+         };
+@@ -543,7 +638,336 @@ where
+         self.process_to_completion(token)
+     }
+
++    #[inline]
++    fn process_text_slice(&self, text: &str, line_number: u64, known_ascii: bool) {
++        if line_number != self.current_line.get() {
++            self.current_line.set(line_number);
++            self.sink.set_current_line(line_number);
++        }
++        let ignore_lf = self.ignore_lf.take();
++        let text = if ignore_lf && text.starts_with('\n') {
++            &text[1..]
++        } else {
++            text
++        };
++        if text.is_empty() {
++            return;
++        }
++        if matches!(
++            self.mode.get(),
++            InsertionMode::InBody | InsertionMode::InCell | InsertionMode::InCaption
++        ) && self.append_text_fast(text, known_ascii)
++        {
++            return;
++        }
++        let _ = self.process_to_completion(Token::Characters(
++            SplitStatus::NotSplit,
++            StrTendril::from_slice(text),
++        ));
++    }
++
++    #[inline]
++    fn try_pop_end_tag(&self, name_bytes: &[u8]) -> bool {
++        if self.open_foreign_count.get() != 0
++            || self.foster_parenting.get()
++            || self.ignore_lf.get()
++        {
++            return false;
++        }
++        let mode = self.mode.get();
++        if !matches!(
++            mode,
++            InsertionMode::InBody
++                | InsertionMode::InCell
++                | InsertionMode::InCaption
++                | InsertionMode::InRow
++        ) {
++            return false;
++        }
++        let mut open = self.open_elems.borrow_mut();
++        let Some(top) = open.last() else {
++            return false;
++        };
++        let elem_name = self.sink.elem_name(top);
++        if *elem_name.ns() != ns!(html) {
++            return false;
++        }
++        let local = elem_name.local_name();
++        if local.as_bytes() != name_bytes {
++            return false;
++        }
++        if mode == InsertionMode::InRow {
++            if *local == local_name!("tr") {
++                drop(elem_name);
++                open.pop();
++                self.mode.set(InsertionMode::InTableBody);
++                return true;
++            }
++            return false;
++        }
++        if mode == InsertionMode::InCell
++            && matches!(*local, local_name!("td") | local_name!("th"))
++        {
++            drop(elem_name);
++            open.pop();
++            drop(open);
++            self.clear_active_formatting_to_marker();
++            self.mode.set(InsertionMode::InRow);
++            return true;
++        }
++        let kind = classify_fast_end_tag(local);
++        drop(elem_name);
++        match kind {
++            Some(FastEndTag::Simple) => {
++                open.pop();
++                true
++            },
++            Some(FastEndTag::Paragraph) => {
++                open.pop();
++                self.open_p_count
++                    .set(self.open_p_count.get().saturating_sub(1));
++                true
++            },
++            Some(FastEndTag::Formatting) => {
++                let mut af = self.active_formatting.borrow_mut();
++                let fast_ok = matches!(
++                    af.last(),
++                    Some(FormatEntry::Element(h, _) | FormatEntry::DeferredElement(h, _))
++                        if self.sink.same_node(top, h)
++                );
++                if fast_ok {
++                    af.pop();
++                    open.pop();
++                    true
++                } else {
++                    false
++                }
++            },
++            None => false,
++        }
++    }
++
++    #[inline]
++    fn try_process_fast_start_tag(
++        &self,
++        name: &LocalName,
++        buf: &str,
++        attrs: &mut [(LocalName, u32, u32)],
++        self_closing: bool,
++    ) -> bool {
++        if self.open_foreign_count.get() != 0
++            || self.foster_parenting.get()
++            || self.ignore_lf.get()
++        {
++            return false;
++        }
++        let mode = self.mode.get();
++        if mode == InsertionMode::InRow {
++            if !self_closing && matches!(*name, local_name!("td") | local_name!("th")) {
++                let top_is_tr = self
++                    .open_elems
++                    .borrow()
++                    .last()
++                    .is_some_and(|top| *self.sink.elem_name(top).local_name() == local_name!("tr"));
++                if top_is_tr && self.insert_element_slices(name, buf, attrs).is_some() {
++                    self.mode.set(InsertionMode::InCell);
++                    self.active_formatting
++                        .borrow_mut()
++                        .push(FormatEntry::Marker);
++                    return true;
++                }
++            }
++            return false;
++        }
++        if mode == InsertionMode::InTableBody {
++            if !self_closing && *name == local_name!("tr") {
++                let top_is_section = self.open_elems.borrow().last().is_some_and(|top| {
++                    matches!(
++                        *self.sink.elem_name(top).local_name(),
++                        local_name!("tbody") | local_name!("thead") | local_name!("tfoot")
++                    )
++                });
++                if top_is_section && self.insert_element_slices(name, buf, attrs).is_some() {
++                    self.mode.set(InsertionMode::InRow);
++                    return true;
++                }
++            }
++            return false;
++        }
++        if !matches!(
++            mode,
++            InsertionMode::InBody | InsertionMode::InCell | InsertionMode::InCaption
++        ) {
++            return false;
++        }
++        match *name {
++            local_name!("area")
++            | local_name!("br")
++            | local_name!("embed")
++            | local_name!("img")
++            | local_name!("keygen")
++            | local_name!("wbr") => {
++                if *name == local_name!("img") && self.form_elem.borrow().is_some() {
++                    return false;
++                }
++                self.reconstruct_active_formatting_elements();
++                if self.create_element_slices(name, buf, attrs).is_some() {
++                    self.frameset_ok.set(false);
++                    return true;
++                }
++                return false;
++            },
++            local_name!("param") | local_name!("source") | local_name!("track") => {
++                return self.create_element_slices(name, buf, attrs).is_some();
++            },
++            _ => {},
++        }
++        if self_closing {
++            return false;
++        }
++        match *name {
++            local_name!("address")
++            | local_name!("article")
++            | local_name!("aside")
++            | local_name!("blockquote")
++            | local_name!("center")
++            | local_name!("details")
++            | local_name!("dialog")
++            | local_name!("dir")
++            | local_name!("div")
++            | local_name!("dl")
++            | local_name!("fieldset")
++            | local_name!("figcaption")
++            | local_name!("figure")
++            | local_name!("footer")
++            | local_name!("header")
++            | local_name!("hgroup")
++            | local_name!("main")
++            | local_name!("menu")
++            | local_name!("nav")
++            | local_name!("ol")
++            | local_name!("p")
++            | local_name!("search")
++            | local_name!("section")
++            | local_name!("summary")
++            | local_name!("ul") => {
++                if *name == local_name!("fieldset") && self.form_elem.borrow().is_some() {
++                    return false;
++                }
++                self.close_p_element_in_button_scope();
++                self.insert_element_slices(name, buf, attrs).is_some()
++            },
++            local_name!("h1")
++            | local_name!("h2")
++            | local_name!("h3")
++            | local_name!("h4")
++            | local_name!("h5")
++            | local_name!("h6") => {
++                self.close_p_element_in_button_scope();
++                if self.current_node_in(tag_sets::heading_tag) {
++                    return false;
++                }
++                self.insert_element_slices(name, buf, attrs).is_some()
++            },
++            local_name!("li") => {
++                let top_is_list = self.open_elems.borrow().last().is_some_and(|top| {
++                    matches!(
++                        *self.sink.elem_name(top).local_name(),
++                        local_name!("ul") | local_name!("ol")
++                    )
++                });
++                if !top_is_list {
++                    return false;
++                }
++                self.frameset_ok.set(false);
++                self.close_p_element_in_button_scope();
++                self.insert_element_slices(name, buf, attrs).is_some()
++            },
++            local_name!("dd") | local_name!("dt") => {
++                let top_is_dl = self
++                    .open_elems
++                    .borrow()
++                    .last()
++                    .is_some_and(|top| *self.sink.elem_name(top).local_name() == local_name!("dl"));
++                if !top_is_dl {
++                    return false;
++                }
++                self.frameset_ok.set(false);
++                self.close_p_element_in_button_scope();
++                self.insert_element_slices(name, buf, attrs).is_some()
++            },
++            local_name!("span")
++            | local_name!("label")
++            | local_name!("cite")
++            | local_name!("abbr")
++            | local_name!("mark")
++            | local_name!("time")
++            | local_name!("samp")
++            | local_name!("kbd")
++            | local_name!("var")
++            | local_name!("dfn")
++            | local_name!("sub")
++            | local_name!("sup")
++            | local_name!("ins")
++            | local_name!("del")
++            | local_name!("bdi")
++            | local_name!("bdo")
++            | local_name!("q") => {
++                self.reconstruct_active_formatting_elements();
++                self.insert_element_slices(name, buf, attrs).is_some()
++            },
++            local_name!("b")
++            | local_name!("big")
++            | local_name!("code")
++            | local_name!("em")
++            | local_name!("font")
++            | local_name!("i")
++            | local_name!("s")
++            | local_name!("small")
++            | local_name!("strike")
++            | local_name!("strong")
++            | local_name!("tt")
++            | local_name!("u") => {
++                self.reconstruct_active_formatting_elements();
++                self.create_formatting_element_slices(name, buf, attrs)
++            },
++            local_name!("a") => {
++                let no_open_a = {
++                    let af = self.active_formatting.borrow();
++                    let mut ok = true;
++                    for entry in af.iter().rev() {
++                        match entry {
++                            FormatEntry::Marker => break,
++                            FormatEntry::Element(_, t) if t.name == local_name!("a") => {
++                                ok = false;
++                                break;
++                            },
++                            FormatEntry::DeferredElement(_, n) if *n == local_name!("a") => {
++                                ok = false;
++                                break;
++                            },
++                            _ => {},
++                        }
++                    }
++                    ok
++                };
++                if !no_open_a {
++                    return false;
++                }
++                self.reconstruct_active_formatting_elements();
++                self.create_formatting_element_slices(name, buf, attrs)
++            },
++            ref other if other.as_bytes().contains(&b'-') => {
++                self.reconstruct_active_formatting_elements();
++                self.insert_element_slices(name, buf, attrs).is_some()
++            },
++            _ => false,
++        }
++    }
++
+     fn end(&self) {
++        self.open_p_count.set(0);
++        self.open_foreign_count.set(0);
+         for elem in self.open_elems.borrow_mut().drain(..).rev() {
+             self.sink.pop(&elem);
+         }
+@@ -555,6 +979,218 @@ where
+     }
+ }
+
++impl<Handle, Sink> TreeBuilder<Handle, Sink>
++where
++    Handle: Clone,
++    Sink: FastTreeSink<Handle = Handle>,
++{
++    #[inline]
++    fn create_element_slices(
++        &self,
++        name: &LocalName,
++        buf: &str,
++        attrs: &mut [(LocalName, u32, u32)],
++    ) -> Option<Handle> {
++        let open = self.open_elems.borrow();
++        let top = open.last()?;
++        let qname = QualName::new(None, ns!(html), name.clone());
++        let elem = if *self.sink.elem_name(top).local_name() == local_name!("template") {
++            let target = self.sink.get_template_contents(top);
++            self.sink.create_and_append_element_slices(
++                &target,
++                qname,
++                buf,
++                attrs,
++                ElementFlags::default(),
++            )
++        } else {
++            self.sink.create_and_append_element_slices(
++                top,
++                qname,
++                buf,
++                attrs,
++                ElementFlags::default(),
++            )
++        };
++        Some(elem)
++    }
++
++    #[inline]
++    fn insert_element_slices(
++        &self,
++        name: &LocalName,
++        buf: &str,
++        attrs: &mut [(LocalName, u32, u32)],
++    ) -> Option<()> {
++        let elem = self.create_element_slices(name, buf, attrs)?;
++        // Always HTML-namespace (fast path requires `open_foreign_count == 0`), so only
++        // `open_p_count` needs updating.
++        if *name == local_name!("p") {
++            self.open_p_count.set(self.open_p_count.get() + 1);
++        }
++        self.open_elems.borrow_mut().push(elem);
++        Some(())
++    }
++
++    #[inline]
++    fn create_formatting_element_slices(
++        &self,
++        name: &LocalName,
++        buf: &str,
++        attrs: &mut [(LocalName, u32, u32)],
++    ) -> bool {
++        if Sink::SUPPORTS_DEFERRED_FMT_ATTRS {
++            let has_same_name = {
++                let af = self.active_formatting.borrow();
++                let mut found = false;
++                for entry in af.iter().rev() {
++                    match entry {
++                        FormatEntry::Marker => break,
++                        FormatEntry::Element(_, t) if t.name == *name => {
++                            found = true;
++                            break;
++                        },
++                        FormatEntry::DeferredElement(_, n) if *n == *name => {
++                            found = true;
++                            break;
++                        },
++                        _ => {},
++                    }
++                }
++                found
++            };
++            if !has_same_name {
++                let Some(elem) = self.create_element_slices(name, buf, attrs) else {
++                    return false;
++                };
++                // HTML-namespace formatting tag (never `<p>`), so `open_p_count`/`open_foreign_count` stay exact.
++                self.open_elems.borrow_mut().push(elem.clone());
++                self.deferred_fmt.set(true);
++                self.active_formatting
++                    .borrow_mut()
++                    .push(FormatEntry::DeferredElement(elem, name.clone()));
++                return true;
++            }
++        }
++        let fmt_attrs = if attrs.is_empty() {
++            Vec::new()
++        } else {
++            attrs
++                .iter()
++                .map(|(local, vs, ve)| Attribute {
++                    name: QualName::new(None, ns!(), local.clone()),
++                    value: if ve <= vs {
++                        StrTendril::new()
++                    } else {
++                        StrTendril::from_slice(&buf[*vs as usize..*ve as usize])
++                    },
++                })
++                .collect()
++        };
++        let tag = Tag {
++            kind: StartTag,
++            name: name.clone(),
++            self_closing: false,
++            had_duplicate_attributes: false,
++            attrs: fmt_attrs,
++        };
++        self.noahs_ark_remove(&tag);
++        let Some(elem) = self.create_element_slices(name, buf, attrs) else {
++            return false;
++        };
++        self.open_elems.borrow_mut().push(elem.clone());
++        self.active_formatting
++            .borrow_mut()
++            .push(FormatEntry::Element(elem, tag));
++        true
++    }
++}
++
++#[derive(Copy, Clone, PartialEq, Eq)]
++enum FastEndTag {
++    Simple,
++    Paragraph,
++    Formatting,
++}
++
++#[inline]
++fn classify_fast_end_tag(name: &LocalName) -> Option<FastEndTag> {
++    match *name {
++        local_name!("p") => Some(FastEndTag::Paragraph),
++        local_name!("div")
++        | local_name!("span")
++        | local_name!("section")
++        | local_name!("article")
++        | local_name!("aside")
++        | local_name!("header")
++        | local_name!("footer")
++        | local_name!("nav")
++        | local_name!("main")
++        | local_name!("ul")
++        | local_name!("ol")
++        | local_name!("li")
++        | local_name!("dl")
++        | local_name!("dt")
++        | local_name!("dd")
++        | local_name!("h1")
++        | local_name!("h2")
++        | local_name!("h3")
++        | local_name!("h4")
++        | local_name!("h5")
++        | local_name!("h6")
++        | local_name!("pre")
++        | local_name!("blockquote")
++        | local_name!("figure")
++        | local_name!("figcaption")
++        | local_name!("address")
++        | local_name!("button")
++        | local_name!("center")
++        | local_name!("details")
++        | local_name!("dialog")
++        | local_name!("dir")
++        | local_name!("fieldset")
++        | local_name!("hgroup")
++        | local_name!("listing")
++        | local_name!("menu")
++        | local_name!("search")
++        | local_name!("summary")
++        | local_name!("label")
++        | local_name!("cite")
++        | local_name!("abbr")
++        | local_name!("mark")
++        | local_name!("time")
++        | local_name!("samp")
++        | local_name!("kbd")
++        | local_name!("var")
++        | local_name!("dfn")
++        | local_name!("sub")
++        | local_name!("sup")
++        | local_name!("ins")
++        | local_name!("del")
++        | local_name!("bdi")
++        | local_name!("bdo")
++        | local_name!("q") => Some(FastEndTag::Simple),
++        local_name!("a")
++        | local_name!("b")
++        | local_name!("big")
++        | local_name!("code")
++        | local_name!("em")
++        | local_name!("font")
++        | local_name!("i")
++        | local_name!("nobr")
++        | local_name!("s")
++        | local_name!("small")
++        | local_name!("strike")
++        | local_name!("strong")
++        | local_name!("tt")
++        | local_name!("u") => Some(FastEndTag::Formatting),
++        // No HTML5 InBody end-tag rule matches a hyphenated name; custom elements always route to
++        // `process_end_tag_in_body`.
++        ref other if other.as_bytes().contains(&b'-') => Some(FastEndTag::Simple),
++        _ => None,
++    }
++}
++
+ pub fn html_elem<Handle>(open_elems: &[Handle]) -> &Handle {
+     &open_elems[0]
+ }
+@@ -581,6 +1217,9 @@ impl<'a, Handle> Iterator for ActiveFormattingIter<'a, Handle> {
+         match self.iter.next() {
+             None | Some((_, &FormatEntry::Marker)) => None,
+             Some((i, FormatEntry::Element(h, t))) => Some((i, h, t)),
++            Some((_, FormatEntry::DeferredElement(..))) => {
++                unreachable!("active_formatting_end_to_marker materializes deferred entries")
++            },
+         }
+     }
+ }
+@@ -616,7 +1255,7 @@ macro_rules! qualname {
+ impl<Handle, Sink> TreeBuilder<Handle, Sink>
+ where
+     Handle: Clone,
+-    Sink: TreeSink<Handle = Handle>,
++    Sink: FastTreeSink<Handle = Handle>,
+ {
+     fn unexpected<T: fmt::Debug>(&self, _thing: &T) -> ProcessResult<Handle> {
+         self.sink.parse_error(if self.opts.exact_errors {
+@@ -635,9 +1274,35 @@ where
+         assert!(self.html_elem_named(node, name));
+     }
+
++    /// Materializes any deferred formatting elements into full `FormatEntry::Element` entries
++    /// before slow-path algorithms inspect or clone their `Tag` attributes.
++    #[cold]
++    fn materialize_active_formatting(&self) {
++        if !self.deferred_fmt.get() {
++            return;
++        }
++        let mut af = self.active_formatting.borrow_mut();
++        for entry in af.iter_mut() {
++            if let FormatEntry::DeferredElement(h, name) = entry {
++                let attrs = self.sink.clone_element_attrs(h);
++                let handle = h.clone();
++                let tag = Tag {
++                    kind: StartTag,
++                    name: name.clone(),
++                    self_closing: false,
++                    had_duplicate_attributes: false,
++                    attrs,
++                };
++                *entry = FormatEntry::Element(handle, tag);
++            }
++        }
++        self.deferred_fmt.set(false);
++    }
++
+     /// Iterate over the active formatting elements (with index in the list) from the end
+     /// to the last marker, or the beginning if there are no markers.
+     fn active_formatting_end_to_marker(&self) -> ActiveFormattingView<'_, Handle> {
++        self.materialize_active_formatting();
+         ActiveFormattingView {
+             data: self.active_formatting.borrow(),
+         }
+@@ -649,7 +1314,10 @@ where
+             .iter()
+             .position(|n| match n {
+                 FormatEntry::Marker => false,
+-                FormatEntry::Element(ref handle, _) => self.sink.same_node(handle, element),
++                FormatEntry::Element(ref handle, _)
++                | FormatEntry::DeferredElement(ref handle, _) => {
++                    self.sink.same_node(handle, element)
++                },
+             })
+     }
+
+@@ -706,11 +1374,48 @@ where
+
+     // Insert at the "appropriate place for inserting a node".
+     fn insert_appropriately(&self, child: NodeOrText<Handle>, override_target: Option<Handle>) {
++        if override_target.is_none() && !self.foster_parenting.get() {
++            let open_elems = self.open_elems.borrow();
++            if let Some(current) = open_elems.last() {
++                if !self.html_elem_named(current, local_name!("template")) {
++                    self.sink.append(current, child);
++                    return;
++                }
++            }
++        }
+         let insertion_point = self.appropriate_place_for_insertion(override_target);
+         self.insert_at(insertion_point, child);
+     }
+
++    #[inline]
+     fn adoption_agency(&self, subject: LocalName) {
++        // Fast path for well-formed formatting elements (`<strong>...</strong>`, `<a>...</a>`,
++        // `<code>...</code>`): when the topmost open element matches `subject` and is also the
++        // topmost active formatting entry, Step 5..10 simply pop both stacks with zero clones.
++        {
++            let mut open = self.open_elems.borrow_mut();
++            let mut fmt = self.active_formatting.borrow_mut();
++            let fast_ok = match (open.last(), fmt.last()) {
++                (Some(cur), Some(FormatEntry::Element(fmt_h, fmt_tag))) => {
++                    fmt_tag.name == subject && self.sink.same_node(fmt_h, cur)
++                },
++                (Some(cur), Some(FormatEntry::DeferredElement(fmt_h, fmt_name))) => {
++                    *fmt_name == subject && self.sink.same_node(fmt_h, cur)
++                },
++                _ => false,
++            };
++            if fast_ok {
++                open.pop();
++                fmt.pop();
++                return;
++            }
++        }
++        self.adoption_agency_slow(subject);
++    }
++
++    #[cold]
++    fn adoption_agency_slow(&self, subject: LocalName) {
++        self.materialize_active_formatting();
+         // 1.
+         if self.current_node_named(subject.clone())
+             && self
+@@ -778,7 +1483,7 @@ where
+
+             let Some((furthest_block_index, furthest_block)) = maybe_furthest_block else {
+                 // 10.
+-                self.open_elems.borrow_mut().truncate(fmt_elem_stack_index);
++                self.truncate_open_elems(fmt_elem_stack_index);
+                 self.active_formatting.borrow_mut().remove(fmt_elem_index);
+                 return;
+             };
+@@ -813,13 +1518,15 @@ where
+                 if inner_counter > 3 {
+                     self.position_in_active_formatting(&node)
+                         .map(|position| self.active_formatting.borrow_mut().remove(position));
+-                    self.open_elems.borrow_mut().remove(node_index);
++                    let removed = self.open_elems.borrow_mut().remove(node_index);
++                    self.on_pop_elem(&removed);
+                     continue;
+                 }
+
+                 let Some(node_formatting_index) = self.position_in_active_formatting(&node) else {
+                     // 13.6.
+-                    self.open_elems.borrow_mut().remove(node_index);
++                    let removed = self.open_elems.borrow_mut().remove(node_index);
++                    self.on_pop_elem(&removed);
+                     continue;
+                 };
+
+@@ -829,6 +1536,9 @@ where
+                         assert!(self.sink.same_node(h, &node));
+                         t.clone()
+                     },
++                    FormatEntry::DeferredElement(..) => {
++                        unreachable!("adoption_agency_slow materializes deferred entries")
++                    },
+                     FormatEntry::Marker => panic!("Found marker during adoption agency"),
+                 };
+                 // FIXME: Is there a way to avoid cloning the attributes twice here (once on their
+@@ -839,7 +1549,12 @@ where
+                     tag.attrs.clone(),
+                     tag.had_duplicate_attributes,
+                 );
+-                self.open_elems.borrow_mut()[node_index] = new_element.clone();
++                let replaced = std::mem::replace(
++                    &mut self.open_elems.borrow_mut()[node_index],
++                    new_element.clone(),
++                );
++                self.on_pop_elem(&replaced);
++                self.on_push_elem(&new_element);
+                 self.active_formatting.borrow_mut()[node_formatting_index] =
+                     FormatEntry::Element(new_element.clone(), tag);
+                 node = new_element;
+@@ -920,7 +1635,42 @@ where
+         }
+     }
+
++    #[inline]
++    fn on_push_elem(&self, elem: &Handle) {
++        let name = self.sink.elem_name(elem);
++        if *name.ns() != ns!(html) {
++            self.open_foreign_count
++                .set(self.open_foreign_count.get() + 1);
++        } else if *name.local_name() == local_name!("p") {
++            self.open_p_count.set(self.open_p_count.get() + 1);
++        }
++    }
++
++    #[inline]
++    fn on_pop_elem(&self, elem: &Handle) {
++        let name = self.sink.elem_name(elem);
++        if *name.ns() != ns!(html) {
++            self.open_foreign_count
++                .set(self.open_foreign_count.get().saturating_sub(1));
++        } else if *name.local_name() == local_name!("p") {
++            self.open_p_count
++                .set(self.open_p_count.get().saturating_sub(1));
++        }
++    }
++
++    #[inline]
++    fn truncate_open_elems(&self, len: usize) {
++        let mut open = self.open_elems.borrow_mut();
++        if len < open.len() {
++            for elem in &open[len..] {
++                self.on_pop_elem(elem);
++            }
++            open.truncate(len);
++        }
++    }
++
+     fn push(&self, elem: &Handle) {
++        self.on_push_elem(elem);
+         self.open_elems.borrow_mut().push(elem.clone());
+     }
+
+@@ -931,6 +1681,7 @@ where
+             .pop()
+             .expect("no current element");
+
++        self.on_pop_elem(&elem);
+         self.sink.pop(&elem);
+         elem
+     }
+@@ -942,15 +1693,17 @@ where
+             .iter()
+             .rposition(|x| self.sink.same_node(elem, x));
+         if let Some(position) = position {
++            self.on_pop_elem(elem);
+             self.open_elems.borrow_mut().remove(position);
+             self.sink.pop(elem);
+         }
+     }
+
++    #[inline]
+     fn is_marker_or_open(&self, entry: &FormatEntry<Handle>) -> bool {
+         match *entry {
+             FormatEntry::Marker => true,
+-            FormatEntry::Element(ref node, _) => self
++            FormatEntry::Element(ref node, _) | FormatEntry::DeferredElement(ref node, _) => self
+                 .open_elems
+                 .borrow()
+                 .iter()
+@@ -960,6 +1713,7 @@ where
+     }
+
+     /// <https://html.spec.whatwg.org/#reconstruct-the-active-formatting-elements>
++    #[inline]
+     fn reconstruct_active_formatting_elements(&self) {
+         {
+             let active_formatting = self.active_formatting.borrow();
+@@ -977,7 +1731,12 @@ where
+                 return;
+             }
+         }
++        self.reconstruct_active_formatting_elements_slow();
++    }
+
++    #[cold]
++    fn reconstruct_active_formatting_elements_slow(&self) {
++        self.materialize_active_formatting();
+         // Step 3. Let entry be the last (most recently added) element in the list of active formatting elements.
+         // NOTE: We track the index of the element instead
+         let mut entry_index = self.active_formatting.borrow().len() - 1;
+@@ -1006,6 +1765,9 @@ where
+             // to obtain new element.
+             let tag = match self.active_formatting.borrow()[entry_index] {
+                 FormatEntry::Element(_, ref t) => t.clone(),
++                FormatEntry::DeferredElement(..) => {
++                    unreachable!("reconstruct_active_formatting_elements_slow materializes entries")
++                },
+                 FormatEntry::Marker => {
+                     panic!("Found marker during formatting element reconstruction")
+                 },
+@@ -1167,7 +1929,9 @@ where
+         TagSet: Fn(ExpandedName) -> bool,
+     {
+         while !self.current_node_in(&tag_set) {
+-            self.open_elems.borrow_mut().pop();
++            if let Some(elem) = self.open_elems.borrow_mut().pop() {
++                self.on_pop_elem(&elem);
++            }
+         }
+     }
+
+@@ -1183,6 +1947,7 @@ where
+             match self.open_elems.borrow_mut().pop() {
+                 None => break,
+                 Some(elem) => {
++                    self.on_pop_elem(&elem);
+                     if pred(self.sink.elem_name(&elem).expanded()) {
+                         break;
+                     }
+@@ -1215,7 +1980,11 @@ where
+         self.expect_to_close(local_name!("p"));
+     }
+
++    #[inline]
+     fn close_p_element_in_button_scope(&self) {
++        if self.open_p_count.get() == 0 {
++            return;
++        }
+         if self.in_scope_named(button_scope, local_name!("p")) {
+             self.close_p_element();
+         }
+@@ -1369,18 +2138,6 @@ where
+
+         declare_tag_set!(listed = [form_associatable] - "img");
+
+-        // Step 7.
+-        let insertion_point = self.appropriate_place_for_insertion(None);
+-        let (node1, node2) = match insertion_point {
+-            InsertionPoint::LastChild(ref p) | InsertionPoint::BeforeSibling(ref p) => {
+-                (p.clone(), None)
+-            },
+-            InsertionPoint::TableFosterParenting {
+-                ref element,
+-                ref prev_element,
+-            } => (element.clone(), Some(prev_element.clone())),
+-        };
+-
+         // Step 12.
+         let qname = QualName::new(None, ns, name);
+         let form_is_associatable = form_associatable(qname.expanded())
+@@ -1391,14 +2148,43 @@ where
+                     .iter()
+                     .any(|a| a.name.expanded() == expanded_name!("", "form")));
+
+-        // By checking whether the form is associatable first, then creating the element
+-        // we can avoid cloning the attributes.
++        if !self.foster_parenting.get() {
++            let open_elems = self.open_elems.borrow();
++            let current = open_elems.last().expect("no current element");
++            if !self.html_elem_named(current, local_name!("template")) {
++                let elem =
++                    create_element_with_flags(&self.sink, qname, attrs, had_duplicate_attributes);
++                if form_is_associatable {
++                    let form = self.form_elem.borrow().as_ref().unwrap().clone();
++                    self.sink.associate_with_form(&elem, &form, (current, None));
++                }
++                self.sink.append(current, AppendNode(elem.clone()));
++                drop(open_elems);
++                if matches!(push, PushFlag::Push) {
++                    self.push(&elem);
++                }
++                return elem;
++            }
++        }
++
++        // Step 7 (foster parenting or `<template>` current node).
++        let insertion_point = self.appropriate_place_for_insertion(None);
+         let elem = create_element_with_flags(&self.sink, qname, attrs, had_duplicate_attributes);
+
+         if form_is_associatable {
+             let form = self.form_elem.borrow().as_ref().unwrap().clone();
+-            self.sink
+-                .associate_with_form(&elem, &form, (&node1, node2.as_ref()));
++            match &insertion_point {
++                InsertionPoint::LastChild(p) | InsertionPoint::BeforeSibling(p) => {
++                    self.sink.associate_with_form(&elem, &form, (p, None));
++                },
++                InsertionPoint::TableFosterParenting {
++                    element,
++                    prev_element,
++                } => {
++                    self.sink
++                        .associate_with_form(&elem, &form, (element, Some(prev_element)));
++                },
++            }
+         }
+
+         self.insert_at(insertion_point, AppendNode(elem.clone()));
+@@ -1513,8 +2299,13 @@ where
+             .attach_declarative_shadow(shadow_host, template, &tag.attrs)
+     }
+
+-    fn create_formatting_element_for(&self, tag: Tag) -> Handle {
+-        // FIXME: This really wants unit tests.
++    /// Applies the Noah's Ark clause: if three equivalent entries already exist after the last
++    /// marker in `active_formatting`, removes the earliest one.
++    #[inline]
++    fn noahs_ark_remove(&self, tag: &Tag) {
++        if self.active_formatting.borrow().is_empty() {
++            return;
++        }
+         let mut first_match = None;
+         let mut matches = 0usize;
+         for (i, _, old_tag) in self.active_formatting_end_to_marker().iter() {
+@@ -1523,12 +2314,17 @@ where
+                 matches += 1;
+             }
+         }
+-
+         if matches >= 3 {
+             self.active_formatting
+                 .borrow_mut()
+                 .remove(first_match.expect("matches with no index"));
+         }
++    }
++
++    #[inline]
++    fn create_formatting_element_for(&self, tag: Tag) -> Handle {
++        // FIXME: This really wants unit tests.
++        self.noahs_ark_remove(&tag);
+
+         let elem = self.insert_element(
+             PushFlag::Push,
+@@ -1552,7 +2348,35 @@ where
+         }
+     }
+
++    #[inline]
++    fn pop_if_top_html(&self, name: &LocalName) -> bool {
++        let popped = {
++            let mut open = self.open_elems.borrow_mut();
++            let matches_top = open.last().is_some_and(|top| {
++                let elem = self.sink.elem_name(top);
++                *elem.ns() == ns!(html) && *elem.local_name() == *name
++            });
++            if matches_top {
++                open.pop()
++            } else {
++                None
++            }
++        };
++        if popped.is_some() {
++            if *name == local_name!("p") {
++                self.open_p_count
++                    .set(self.open_p_count.get().saturating_sub(1));
++            }
++            true
++        } else {
++            false
++        }
++    }
++
+     fn process_end_tag_in_body(&self, tag: Tag) {
++        if self.pop_if_top_html(&tag.name) {
++            return;
++        }
+         // Look back for a matching open element.
+         let mut match_idx = None;
+         for (i, elem) in self.open_elems.borrow().iter().enumerate().rev() {
+@@ -1581,7 +2405,7 @@ where
+             // mis-nested tags
+             self.unexpected(&tag);
+         }
+-        self.open_elems.borrow_mut().truncate(match_idx);
++        self.truncate_open_elems(match_idx);
+     }
+
+     fn handle_misnested_a_tags(&self, tag: &Tag) {
+@@ -1603,13 +2427,25 @@ where
+
+     //§ tree-construction
+     fn is_foreign(&self, token: &Token) -> bool {
++        if self.open_foreign_count.get() == 0 {
++            return false;
++        }
+         if let Token::Eof = *token {
+             return false;
+         }
+
+-        if self.open_elems.borrow().is_empty() {
++        let open = self.open_elems.borrow();
++        let len = open.len();
++        if len == 0 {
+             return false;
+         }
++        if len > 1 {
++            let last = &open[len - 1];
++            if *self.sink.elem_name(last).ns() == ns!(html) {
++                return false;
++            }
++        }
++        drop(open);
+
+         let current = self.adjusted_current_node();
+         let elem_name = self.sink.elem_name(&current);
+diff --git a/src/tree_builder/rules.rs b/src/tree_builder/rules.rs
+index ed5291c..6e0c02f 100644
+--- a/src/tree_builder/rules.rs
++++ b/src/tree_builder/rules.rs
+@@ -16,7 +16,7 @@ use crate::tokenizer::TagKind::{EndTag, StartTag};
+ use crate::tree_builder::tag_sets::*;
+ use crate::tree_builder::types::*;
+ use crate::tree_builder::{
+-    html_elem, ElemName, NodeOrText::AppendNode, StrTendril, Tag, TreeBuilder, TreeSink,
++    html_elem, ElemName, FastTreeSink, NodeOrText::AppendNode, Tag, TreeBuilder,
+ };
+ use crate::QualName;
+ use markup5ever::interface::tree_builder::create_element_with_flags;
+@@ -25,9 +25,9 @@ use std::borrow::Cow::Borrowed;
+
+ use crate::tendril::SliceExt;
+
+-fn any_not_whitespace(x: &StrTendril) -> bool {
+-    // FIXME: this might be much faster as a byte scan
+-    x.chars().any(|c| !c.is_ascii_whitespace())
++#[inline]
++pub(super) fn any_not_whitespace(x: &str) -> bool {
++    x.bytes().any(|b| !b.is_ascii_whitespace())
+ }
+
+ fn current_node<Handle>(open_elems: &[Handle]) -> &Handle {
+@@ -87,7 +87,7 @@ macro_rules! tag {
+ impl<Handle, Sink> TreeBuilder<Handle, Sink>
+ where
+     Handle: Clone,
+-    Sink: TreeSink<Handle = Handle>,
++    Sink: FastTreeSink<Handle = Handle>,
+ {
+     /// Process an HTML token.
+     ///
+@@ -416,7 +416,7 @@ where
+
+                 Token::Characters(_, text) => {
+                     self.reconstruct_active_formatting_elements();
+-                    if any_not_whitespace(&text) {
++                    if self.frameset_ok.get() && any_not_whitespace(&text) {
+                         self.frameset_ok.set(false);
+                     }
+                     self.append_text(text)
+@@ -468,7 +468,7 @@ where
+
+                     // FIXME: can we get here in the fragment case?
+                     // What to do with the first element then?
+-                    self.open_elems.borrow_mut().truncate(1);
++                    self.truncate_open_elems(1);
+                     self.insert_element_for(tag);
+                     self.mode.set(InsertionMode::InFrameset);
+                     ProcessResult::Done
+@@ -620,6 +620,9 @@ where
+                               </figure> | </footer> | </header> | </hgroup> | </listing> | </main> | </menu> |
+                               </nav> | </ol> | </pre> | </search> | </section> | </select> | </summary> | </ul>),
+                 ) => {
++                    if self.pop_if_top_html(&tag.name) {
++                        return ProcessResult::Done;
++                    }
+                     if !self.in_scope_named(default_scope, tag.name.clone()) {
+                         self.unexpected(&tag);
+                     } else {
+@@ -691,6 +694,9 @@ where
+                 },
+
+                 Token::Tag(tag!(</p>)) => {
++                    if self.pop_if_top_html(&local_name!("p")) {
++                        return ProcessResult::Done;
++                    }
+                     if !self.in_scope_named(button_scope, local_name!("p")) {
+                         self.sink.parse_error(Borrowed("No <p> tag to close"));
+                         self.insert_phantom(local_name!("p"));
+@@ -700,6 +706,9 @@ where
+                 },
+
+                 Token::Tag(tag @ tag!(</li> | </dd> | </dt>)) => {
++                    if self.pop_if_top_html(&tag.name) {
++                        return ProcessResult::Done;
++                    }
+                     let in_scope = if tag.name == local_name!("li") {
+                         self.in_scope_named(list_item_scope, tag.name.clone())
+                     } else {
+@@ -715,6 +724,9 @@ where
+                 },
+
+                 Token::Tag(tag @ tag!(</h1> | </h2> | </h3> | </h4> | </h5> | </h6>)) => {
++                    if self.pop_if_top_html(&tag.name) {
++                        return ProcessResult::Done;
++                    }
+                     if self.in_scope(default_scope, |n| self.elem_in(&n, heading_tag)) {
+                         self.generate_implied_end_tags(cursory_implied_end);
+                         if !self.current_node_named(tag.name) {
+@@ -1671,7 +1683,7 @@ where
+                     }
+
+                     if eq {
+-                        self.open_elems.borrow_mut().truncate(stack_idx);
++                        self.truncate_open_elems(stack_idx);
+                         return ProcessResult::Done;
+                     }
+
+diff --git a/src/tree_builder/types.rs b/src/tree_builder/types.rs
+index 9177ff2..0bd2bee 100644
+--- a/src/tree_builder/types.rs
++++ b/src/tree_builder/types.rs
+@@ -11,6 +11,7 @@
+
+ use crate::tokenizer::states::RawKind;
+ use crate::tokenizer::Tag;
++use crate::LocalName;
+
+ use crate::tendril::StrTendril;
+
+@@ -94,6 +95,10 @@ pub(crate) enum ProcessResult<Handle> {
+
+ pub(crate) enum FormatEntry<Handle> {
+     Element(Handle, Tag),
++    /// Fast-path formatting element whose `Tag` attributes stay on the DOM node (`Handle`)
++    /// until materialized via `FastTreeSink::clone_element_attrs` on Noah's Ark, reconstruction,
++    /// or the slow adoption-agency path.
++    DeferredElement(Handle, LocalName),
+     Marker,
+ }
+
