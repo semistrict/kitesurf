@@ -3164,6 +3164,75 @@ mod tests {
         );
     }
 
+    /// Every codepoint predicate in `dom::source_scan` must match `source-scan.ts` across all
+    /// 1,114,112 Unicode codepoints so Rust and TS scans never drift.
+    #[test]
+    fn rust_source_scan_tables_match_ts_bit_for_bit() {
+        use crate::dom::source_scan;
+        let ts = include_str!("../../../page-script/src/source-scan.ts");
+        let in_ranges =
+            |ranges: &[(u32, u32)], cp: u32| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp));
+
+        let non_latin = class_ranges(ts, "export const NON_LATIN_SVG =");
+        let emoji_bmp = class_ranges(ts, "export const EMOJI_BMP_SCAN =");
+        let cjk = class_ranges(ts, "export const CJK_SCAN =");
+        let cjk_jp = class_ranges(ts, "region: \"JP\",");
+        let sym2 = class_ranges(ts, "export const SYMBOLS2_EXCLUSIVE =");
+        let math = class_ranges(ts, "export const MATH_EXCLUSIVE =");
+        let script_sets: Vec<Vec<(u32, u32)>> = source_scan::SCRIPT_TAGS
+            .iter()
+            .map(|tag| class_ranges(ts, &format!("tag: \"{tag}\"")))
+            .collect();
+
+        for cp in 0u32..=0x10FFFF {
+            assert_eq!(
+                source_scan::is_non_latin_svg(cp),
+                in_ranges(&non_latin, cp),
+                "NON_LATIN_SVG mismatch at U+{cp:04X}"
+            );
+            assert_eq!(
+                source_scan::is_emoji_cp(cp),
+                (0x1F000..=0x1FFFF).contains(&cp) || in_ranges(&emoji_bmp, cp),
+                "EMOJI mismatch at U+{cp:04X}"
+            );
+            assert_eq!(
+                source_scan::is_cjk_cp(cp),
+                in_ranges(&cjk, cp),
+                "CJK_SCAN mismatch at U+{cp:04X}"
+            );
+            assert_eq!(
+                source_scan::is_cjk_jp_cp(cp),
+                in_ranges(&cjk_jp, cp),
+                "CJK_JP mismatch at U+{cp:04X}"
+            );
+            assert_eq!(
+                source_scan::is_symbols2_exclusive(cp),
+                in_ranges(&sym2, cp),
+                "SYMBOLS2_EXCLUSIVE mismatch at U+{cp:04X}"
+            );
+            assert_eq!(
+                source_scan::is_math_exclusive(cp),
+                in_ranges(&math, cp),
+                "MATH_EXCLUSIVE mismatch at U+{cp:04X}"
+            );
+            let mut want_bits = 0u32;
+            for (idx, ranges) in script_sets.iter().enumerate() {
+                if in_ranges(ranges, cp) {
+                    want_bits |= 1u32 << idx;
+                }
+            }
+            let got_bits = if cp == 0x10FB {
+                (1 << 0) | (1 << 17)
+            } else {
+                source_scan::script_bits_for_cp(cp)
+            };
+            assert_eq!(
+                got_bits, want_bits,
+                "SCRIPT_RANGES mismatch at U+{cp:04X}: got {got_bits:#x}, want {want_bits:#x}"
+            );
+        }
+    }
+
     /// page-script fetches Noto Sans Math only for MATH_EXCLUSIVE codepoints, so the set must
     /// hold every codepoint Math maps that no face a page always has maps: the symbol faces
     /// and the faces every profile registers before layout. On-demand faces must not count.

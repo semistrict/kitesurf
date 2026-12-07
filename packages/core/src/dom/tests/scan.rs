@@ -305,7 +305,10 @@ fn ground_truth(html: &str) -> Value {
 }
 
 fn check(html: &str) {
-    let scan = scan_value(html);
+    let mut scan = scan_value(html);
+    if let Some(obj) = scan.as_object_mut() {
+        obj.remove("source");
+    }
     let truth = ground_truth(html);
     assert_eq!(
         scan, truth,
@@ -758,6 +761,148 @@ fn xhtml_script_body_expands_char_refs() {
 }
 
 #[test]
+fn source_scan_outline_and_font_signals_match_contract() {
+    // Real canvas enables full outlines (including non-Latin).
+    let canvas = scan_value("<canvas width=100></canvas><p>漢字 한글 →</p>")["source"].clone();
+    assert_eq!(canvas["fonts"]["outline"], true);
+    assert_eq!(canvas["fonts"]["outlineNonLatin"], true);
+    assert_eq!(canvas["fonts"]["cjk"], true);
+    assert_eq!(canvas["fonts"]["symbols"], true);
+    assert_eq!(canvas["fonts"]["scripts"], json!(["Hang"]));
+
+    // Canvas in attribute, comment, or script does not enable outlines.
+    for fake in [
+        r#"<div data-tag="<canvas></canvas>"><p>漢字</p></div>"#,
+        "<!-- <canvas></canvas> --><p>漢字</p>",
+        r#"<script>const s = "<canvas></canvas>";</script><p>漢字</p>"#,
+        r#"<div title="</x><canvas>">t</div>"#,
+    ] {
+        let f = &scan_value(fake)["source"]["fonts"];
+        assert_eq!(f["outline"], false, "fake canvas: {fake}");
+        assert_eq!(f["outlineNonLatin"], false, "fake canvas: {fake}");
+    }
+
+    // Latin-only SVG text keeps non-Latin faces lazy; non-Latin SVG text (including named
+    // entities decoded by html5ever) upgrades to full outlines.
+    let latin_svg = scan_value("<svg><text>Hello &mdash; café</text></svg><p>漢字</p>");
+    assert_eq!(latin_svg["source"]["fonts"]["outline"], true);
+    assert_eq!(latin_svg["source"]["fonts"]["outlineNonLatin"], false);
+    assert_eq!(latin_svg["source"]["fonts"]["cjk"], true);
+
+    for non_latin_svg in [
+        "<svg><text>漢</text></svg>",
+        "<svg><text>&#x6F22;</text></svg>",
+        "<svg><text>&infin;</text></svg>",
+        "<svg width=100%/><text>漢</text></svg>",
+        r#"<svg data-x="a/>b"><text>漢</text></svg>"#,
+        r#"<svg><rect data-x="</svg>"/><text>漢</text></svg>"#,
+        "<svg><!-- </svg> --><text>漢</text></svg>",
+        "<svg><!-- </svg> --!><text>漢</text></svg>",
+        "<svg><![CDATA[</svg>]]><text>漢</text></svg>",
+        "<svg><foreignObject><textarea></svg></textarea></foreignObject><text>漢</text></svg>",
+        "<svg><foreignObject><style>/* </svg> */</style></foreignObject><text>漢</text></svg>",
+        "<svg><foreignObject><title></svg></title><p>hi</p></foreignObject><text>漢</text></svg>",
+        "<svg><foreignObject><span></svg></span></foreignObject><text>漢</text></svg>",
+        "<svg><foreignObject><svg><p>x</p></foreignObject><text>漢</text></svg>",
+        "<svg><desc><textarea></svg></textarea></desc><text>漢</text></svg>",
+        "<head><title>d</title></head><svg><title><title></svg></title><p>x</p></title><text>漢</text></svg>",
+        r#"<iframe srcdoc="<svg><text>Hello</text></svg>"></iframe>"#,
+        r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><script src="a.js"/><canvas></canvas></html>"#,
+    ] {
+        let f = &scan_value(non_latin_svg)["source"]["fonts"];
+        assert_eq!(f["outline"], true, "{non_latin_svg}");
+        assert_eq!(f["outlineNonLatin"], true, "{non_latin_svg}");
+    }
+
+    // Icon-only SVG followed by HTML <text> does not request outlines.
+    let icon_only = scan_value("<svg><rect/></svg><text>outside</text>");
+    assert_eq!(icon_only["source"]["fonts"]["outline"], false);
+    assert_eq!(icon_only["source"]["fonts"]["outlineNonLatin"], false);
+}
+
+#[test]
+fn source_scan_serif_mono_lang_doctype_and_events_are_chunk_invariant() {
+    let cases = [
+        (
+            "<!doctype html><p style='font-family:sans-serif'>plain</p>",
+            false,
+            false,
+            false,
+            Some(("<!DOCTYPE html>", 15usize)),
+        ),
+        (
+            " \n<!-- a --><!----><!DOCTYPE html><style>body{font-family:DM%20Mono,serif}</style>",
+            true,
+            true,
+            false,
+            Some(("<!DOCTYPE html>", 34usize)),
+        ),
+        (
+            "  <!-- a -->\n<!DOCTYPE html PUBLIC \"x\"><button onclick='go()'>Roboto   Slab</button>",
+            false,
+            true,
+            true,
+            Some(("<!DOCTYPE html PUBLIC \"x\">", 39usize)),
+        ),
+        (
+            "<!DOCTYPE html SYSTEM \"about:legacy-compat\"><p>sans-serifserif</p>",
+            false,
+            true,
+            false,
+            Some(("<!DOCTYPE html SYSTEM \"about:legacy-compat\">", 44usize)),
+        ),
+        (
+            "<!doctypes><p>serifsans-serif</p><p class='font-mono'>Book  Antiqua</p>",
+            true,
+            true,
+            false,
+            None,
+        ),
+        (
+            "<!-- a --> b --><!doctype html><p>one = 1; sans-serif only</p>",
+            false,
+            false,
+            false,
+            None,
+        ),
+    ];
+
+    for (html, want_mono, want_serif, want_ev, want_dt) in cases {
+        let whole = scan_value(html);
+        let src = &whole["source"];
+        assert_eq!(src["fonts"]["mono"], want_mono, "mono: {html}");
+        assert_eq!(src["fonts"]["serif"], want_serif, "serif: {html}");
+        assert_eq!(src["eventHandlerAttributes"], want_ev, "ev: {html}");
+        match want_dt {
+            Some((markup, end)) => {
+                assert_eq!(src["doctype"]["markup"], markup, "dt markup: {html}");
+                assert_eq!(src["doctype"]["utf8End"], end, "dt end: {html}");
+            }
+            None => assert!(src["doctype"].is_null(), "dt none: {html}"),
+        }
+        for chunk_bytes in [1, 2, 3, 5, 7, 16, 64] {
+            assert_eq!(
+                scan_in_chunks(html, chunk_bytes),
+                whole,
+                "chunk={chunk_bytes} for {html}"
+            );
+        }
+    }
+}
+
+#[test]
+fn source_scan_cjk_regions_and_script_numeric_refs() {
+    let jp = scan_value("<html lang='ja-JP'><p>x</p></html>");
+    assert_eq!(jp["source"]["fonts"]["cjkRegions"], json!(["JP"]));
+    let tc = scan_value("<div xml:lang='zh_Hant'>x</div>");
+    assert_eq!(tc["source"]["fonts"]["cjkRegions"], json!(["TC"]));
+    let neg = scan_value("<div lang='javascript'>x</div>");
+    assert_eq!(neg["source"]["fonts"]["cjkRegions"], json!([]));
+    let script_ref = scan_value("<script>el.innerHTML = '&#x6F22;';</script>");
+    assert_eq!(script_ref["source"]["fonts"]["cjk"], true);
+}
+
+#[test]
 fn xhtml_cdata_content_keeps_refs_literal() {
     let html = concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -920,4 +1065,488 @@ fn a_byte_order_mark_inside_the_document_survives_chunking() {
         whole,
         "a U+FEFF that starts the second chunk is script text"
     );
+}
+
+#[test]
+fn source_scan_review_regressions() {
+    // 1. <svg><style> monospace sets mono=true across chunk boundaries.
+    let svg_style = "<svg><style>text{font-family:monospace}</style><text>x</text></svg>";
+    assert_eq!(scan_value(svg_style)["source"]["fonts"]["mono"], true);
+    for chunk in [1usize, 3, 16, 64] {
+        assert_eq!(
+            scan_in_chunks(svg_style, chunk)["source"]["fonts"]["mono"],
+            true
+        );
+    }
+
+    // 2. <svg><foreignObject> without <text> stays lazy; Latin <text> keeps non-Latin lazy.
+    let fo_only = r#"<svg viewBox="0 0 24 24"><foreignObject width="24" height="24"><span>i</span></foreignObject></svg>"#;
+    assert_eq!(scan_value(fo_only)["source"]["fonts"]["outline"], false);
+    assert_eq!(
+        scan_value(fo_only)["source"]["fonts"]["outlineNonLatin"],
+        false
+    );
+    let fo_text = r#"<svg viewBox="0 0 24 24"><foreignObject><span>i</span></foreignObject><text>a</text></svg><p>漢</p>"#;
+    assert_eq!(scan_value(fo_text)["source"]["fonts"]["outline"], true);
+    assert_eq!(
+        scan_value(fo_text)["source"]["fonts"]["outlineNonLatin"],
+        false
+    );
+
+    // 3. `sans-serif` never false-positives when tail/chunk boundaries land inside `sans-`.
+    let short_sans = format!("XXXXsans-serif{}", "-".repeat(26));
+    assert_eq!(scan_value(&short_sans)["source"]["fonts"]["serif"], false);
+    for chunk in [1usize, 2, 3, 5, 16, 32] {
+        assert_eq!(
+            scan_in_chunks(&short_sans, chunk)["source"]["fonts"]["serif"],
+            false
+        );
+    }
+    for pad in 32725..=32742 {
+        let prod_sans = format!("{}sans-serif{}", "a".repeat(pad), "-".repeat(40));
+        assert_eq!(
+            scan_in_chunks(&prod_sans, 32768)["source"]["fonts"]["serif"],
+            false,
+            "prod chunk pad={pad}"
+        );
+    }
+
+    // 4. Unicode JS `\s` (NBSP) between two-word serif and DM Mono tokens.
+    for html in ["<p>Roboto\u{00A0}Slab</p>", "<p>Book\u{00A0}Antiqua</p>"] {
+        assert_eq!(scan_value(html)["source"]["fonts"]["serif"], true);
+        for chunk in [1usize, 3, 7, 16] {
+            assert_eq!(
+                scan_in_chunks(html, chunk)["source"]["fonts"]["serif"],
+                true
+            );
+        }
+    }
+    let nbsp_mono = "<p class=\"DM\u{00A0}Mono\">x</p>";
+    assert_eq!(scan_value(nbsp_mono)["source"]["fonts"]["mono"], true);
+
+    // 5. Wide separator run in `DM   Mono` across a 64 KiB style boundary.
+    let style_dm = format!(
+        "<style>{}DM{}Mono{}</style>",
+        "x".repeat(65527),
+        " ".repeat(33),
+        "y".repeat(10)
+    );
+    assert_eq!(scan_value(&style_dm)["source"]["fonts"]["mono"], true);
+    assert_eq!(
+        scan_in_chunks(&style_dm, 32768)["source"]["fonts"]["mono"],
+        true
+    );
+
+    // 6. Unterminated/oversized doctype body is bounded and returns null.
+    let huge_doctype = format!("<!doctype html {}", "a".repeat(8192));
+    assert_eq!(scan_value(&huge_doctype)["source"]["doctype"], Value::Null);
+    let sys_two = r#"<!doctype html system "x" "y"><p>x"#;
+    assert_eq!(
+        scan_value(sys_two)["source"]["doctype"]["markup"],
+        r#"<!DOCTYPE html SYSTEM "x">"#
+    );
+
+    // 7. Leading `=` before an attribute name must not swallow a following `on*` attribute.
+    let eq_before_on = "<img src=x = onerror=alert(1)>";
+    assert_eq!(
+        scan_value(eq_before_on)["source"]["eventHandlerAttributes"],
+        true
+    );
+    assert_eq!(
+        scan_in_chunks(eq_before_on, 2)["source"]["eventHandlerAttributes"],
+        true
+    );
+
+    // 8. Duplicate attributes keep only the first occurrence per HTML5.
+    for html in [
+        "<div class=x class=font-mono>hi</div>",
+        "<div title=\"x\" title=\"\u{4E2D}\u{6587}\">hi</div>",
+        "<div lang=\"en\" lang=\"ja\">hi</div>",
+    ] {
+        let whole = scan_value(html);
+        assert_eq!(whole["source"]["fonts"]["mono"], false, "{html}");
+        assert_eq!(whole["source"]["fonts"]["cjk"], false, "{html}");
+        assert_eq!(whole["source"]["fonts"]["cjkRegions"], json!([]), "{html}");
+        for chunk in [1usize, 3, 16] {
+            assert_eq!(scan_in_chunks(html, chunk), whole, "{html} chunk={chunk}");
+        }
+    }
+
+    // 9. Long `lang` attribute value stays chunk-invariant across the prolog boundary.
+    let long_lang = format!(r#"<div lang="ja{}">hi</div>"#, " ".repeat(498));
+    let expected_ja = json!(["JP"]);
+    assert_eq!(
+        scan_value(&long_lang)["source"]["fonts"]["cjkRegions"],
+        expected_ja
+    );
+    for chunk in [1usize, 2, 16, 512] {
+        assert_eq!(
+            scan_in_chunks(&long_lang, chunk)["source"]["fonts"]["cjkRegions"],
+            expected_ja,
+            "long_lang chunk={chunk}"
+        );
+    }
+
+    // 10. Quoted attribute values normalize CR/CRLF -> LF and NUL -> U+FFFD like html5ever.
+    for (html, key, field, expected) in [
+        ("<iframe id=\"a\rb\"></iframe>", "iframes", "id", "a\nb"),
+        ("<iframe id=\"a\r\nb\"></iframe>", "iframes", "id", "a\nb"),
+        (
+            "<iframe id=\"a\0b\"></iframe>",
+            "iframes",
+            "id",
+            "a\u{FFFD}b",
+        ),
+        ("<iframe src=\"a\rb\"></iframe>", "iframes", "src", "a\nb"),
+        (
+            "<iframe src=\"a\0b\"></iframe>",
+            "iframes",
+            "src",
+            "a\u{FFFD}b",
+        ),
+        (
+            "<script nonce=\"a\rb\">1</script>",
+            "scripts",
+            "nonce",
+            "a\nb",
+        ),
+        (
+            "<script nonce=\"a\0b\">1</script>",
+            "scripts",
+            "nonce",
+            "a\u{FFFD}b",
+        ),
+    ] {
+        check(html);
+        let whole = scan_value(html);
+        assert_eq!(whole[key][0][field], expected, "{html}");
+        for chunk in [1usize, 7, 64] {
+            assert_eq!(scan_in_chunks(html, chunk), whole, "{html} chunk={chunk}");
+        }
+    }
+
+    // 11. Single tag with >4096 unique attrs stays bounded and still flags later `on*` handlers.
+    let mut wide_tag = String::from("<div ");
+    for i in 0..5_000u32 {
+        use std::fmt::Write;
+        let _ = write!(wide_tag, "a{i}=1 ");
+    }
+    wide_tag.push_str("onclick=x></div>");
+    assert_eq!(
+        scan_value(&wide_tag)["source"]["eventHandlerAttributes"],
+        true
+    );
+
+    // 12. Foreign-content HTML breakout tags restore template inertness and meta CSP.
+    let breakout = concat!(
+        "<svg><p>",
+        "<template><script>window.pwned=1</script></template>",
+        "<meta http-equiv=\"content-security-policy\" content=\"script-src 'none'\">",
+    );
+    check(breakout);
+    let breakout_scan = scan_value(breakout);
+    assert_eq!(breakout_scan["scripts"].as_array().unwrap().len(), 0);
+    assert_eq!(breakout_scan["metaCsp"], json!(["script-src 'none'"]));
+    // Negative control: `<p>` inside `<svg><foreignObject>` does not break out of `<svg>`.
+    let fo_p = "<svg><foreignObject><p>hi</p></foreignObject><text>a</text></svg><p>漢</p>";
+    assert_eq!(scan_value(fo_p)["source"]["fonts"]["outline"], true);
+    assert_eq!(
+        scan_value(fo_p)["source"]["fonts"]["outlineNonLatin"],
+        false
+    );
+    let fo_p_non_latin = "<svg><foreignObject><p>hi</p></foreignObject><text>漢</text></svg>";
+    assert_eq!(
+        scan_value(fo_p_non_latin)["source"]["fonts"]["outline"],
+        true
+    );
+    assert_eq!(
+        scan_value(fo_p_non_latin)["source"]["fonts"]["outlineNonLatin"],
+        true
+    );
+
+    // 13. Real `<canvas>` and `<iframe srcdoc>` inside `<svg><foreignObject>` / `<math><mtext>`
+    // request full outlines.
+    for html in [
+        "<svg><foreignObject><canvas id=c></canvas></foreignObject></svg>",
+        "<svg><foreignObject><div><canvas></canvas></div></foreignObject></svg>",
+        "<math><mtext><canvas></canvas></mtext></math>",
+        r#"<svg><foreignObject><iframe srcdoc="<canvas></canvas>"></iframe></foreignObject></svg>"#,
+    ] {
+        let f = &scan_value(html)["source"]["fonts"];
+        assert_eq!(f["outline"], true, "{html}");
+        assert_eq!(f["outlineNonLatin"], true, "{html}");
+    }
+
+    // 14. XHTML `<script>` scans unescaped markup for `on*=` handlers (xml5ever parses them as
+    // elements), while `<![CDATA[...]]>`, comments, PIs, and HTML `<script>` stay false.
+    let xhtml_hdr = "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.1//EN\" \"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd\">";
+    for xhtml in [
+        format!("{xhtml_hdr}<html><body><script>var s=\"<div onclick=x()>\";</script></body></html>"),
+        format!("{xhtml_hdr}<html><body><script type=\"text/plain\"><span onmouseover=\"f()\"></span></script></body></html>"),
+        format!("{xhtml_hdr}<html><body><script src=\"a.js\"><img onerror=\"g()\"/></script></body></html>"),
+        format!("{xhtml_hdr}<html><body><script type=\"text/plain\"><!-- <![CDATA[ --><div onclick=\"x()\"></div></script></body></html>"),
+        format!("{xhtml_hdr}<html><body><script type=\"text/plain\"><?pi <![CDATA[ ?><div onclick=\"x()\"></div></script></body></html>"),
+    ] {
+        assert_eq!(
+            scan_value(&xhtml)["source"]["eventHandlerAttributes"],
+            true,
+            "{xhtml}"
+        );
+    }
+    for neg in [
+        format!("{xhtml_hdr}<html><body><script><![CDATA[var s=\"<div onclick=x()>\";]]></script></body></html>"),
+        format!("{xhtml_hdr}<html><body><script type=\"text/plain\"><!-- <div onclick=\"x()\"></div> --></script></body></html>"),
+        format!("{xhtml_hdr}<html><body><script type=\"text/plain\"><?pi <div onclick=\"x()\"></div> ?></script></body></html>"),
+        "<!DOCTYPE html><script>var s=\"<div onclick=x()>\";</script>".to_string(),
+    ] {
+        assert_eq!(
+            scan_value(&neg)["source"]["eventHandlerAttributes"],
+            false,
+            "{neg}"
+        );
+    }
+
+    // 15. Arabic/Hebrew/Armenian/Syriac 2-byte UTF-8 fast-skip keeps exact script flags.
+    for (html, expected_scripts) in [
+        ("<p>مرحبا بالعالم مرحبا بالعالم</p>", json!(["Arab"])),
+        ("<p>שלום עולם שלום עולם</p>", json!(["Hebr"])),
+        ("<p>Բարև աշխարհ Բարև աշխարհ</p>", json!(["Armn"])),
+        ("<p>مرحبا שלום Բարև</p>", json!(["Arab", "Hebr", "Armn"])),
+        ("<p>ܫܠܡܐ ޝުކުރިއްޔާ</p>", json!([])),
+    ] {
+        let whole = scan_value(html);
+        assert_eq!(
+            whole["source"]["fonts"]["scripts"], expected_scripts,
+            "{html}"
+        );
+        assert_eq!(
+            scan_in_chunks(html, 5)["source"]["fonts"]["scripts"],
+            expected_scripts
+        );
+    }
+
+    // 16. `has_mono_face` across alignment offsets 0..=32 (SIMD128 on wasm32, scalar on host).
+    for offset in 0..=32usize {
+        let pad = "a".repeat(offset);
+        for token in [
+            "monospace",
+            "FONT-MONO",
+            "DM Mono",
+            "DM+Mono",
+            "DM%20Mono",
+            "dm\t  mono",
+        ] {
+            let html = format!("<style>{pad}/* {token} */</style>");
+            assert_eq!(
+                scan_value(&html)["source"]["fonts"]["mono"],
+                true,
+                "offset={offset} token={token}"
+            );
+        }
+        for neg in ["monopoly", "DMMono", "font_mono", "mono"] {
+            let html = format!("<style>{pad}/* {neg} */</style>");
+            assert_eq!(
+                scan_value(&html)["source"]["fonts"]["mono"],
+                false,
+                "neg offset={offset} token={neg}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cdata_inside_integration_point_is_scanned_and_not_markup() {
+    let script_in_cdata =
+        "<svg><foreignObject><![CDATA[1 > 0 <script src=evil.js></script>]]></foreignObject></svg>";
+    check(script_in_cdata);
+    assert_eq!(
+        scan_value(script_in_cdata)["scripts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    assert_eq!(
+        scan_value("<svg><foreignObject><![CDATA[😀]]></foreignObject></svg>")["source"]["fonts"]
+            ["emoji"],
+        true
+    );
+    assert_eq!(
+        scan_value("<svg><desc><![CDATA[漢字]]></desc></svg>")["source"]["fonts"]["cjk"],
+        true
+    );
+    assert_eq!(
+        scan_value("<math><mtext><![CDATA[漢]]></mtext></math>")["source"]["fonts"]["cjk"],
+        true
+    );
+
+    // Negative control: once an HTML child is open inside `<foreignObject>`, the current node
+    // is HTML, so `<![CDATA[` is a bogus comment up to `>` and a trailing script executes.
+    let html_child_cdata = "<svg><foreignObject><div><![CDATA[1 > 0 <script src=real.js></script>]]></div></foreignObject></svg>";
+    check(html_child_cdata);
+    assert_eq!(
+        scan_value(html_child_cdata)["scripts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn integration_point_close_does_not_desync_foreign_scope() {
+    for html in [
+        "<svg><desc></svg></desc><textarea><script>alert(1)</script></textarea>",
+        "<svg><title></svg></title><title><script>alert(1)</script></title>",
+        "<math><mtext></math></mtext><textarea><script>alert(1)</script></textarea>",
+        "<svg><desc><p>a</svg></desc><textarea><script>alert(1)</script></textarea>",
+        "<svg><foreignObject><span></foreignObject></svg><textarea><script>alert(1)</script></textarea>",
+    ] {
+        check(html);
+        assert_eq!(
+            scan_value(html)["scripts"].as_array().unwrap().len(),
+            0,
+            "{html}"
+        );
+    }
+}
+
+#[test]
+fn foreign_end_tag_breakouts_and_mglyph_stay_spec_aligned() {
+    for html in [
+        "<svg></br><iframe src=f.html></iframe>",
+        "<svg></br><title>real title</title>",
+        "<svg></br><base href=/b/>",
+        r#"<svg></p><script>var a = "<div>x</script>"#,
+        "<math><mi><mglyph><iframe src=i.html></iframe></mglyph></mi></math>",
+        r#"<math><mi><malignmark><noframes><plaintext><mo><meta http-equiv=content-security-policy content="default-src 'none'">"#,
+    ] {
+        check(html);
+    }
+    assert_eq!(
+        scan_value("<svg></br><iframe src=f.html></iframe>")["iframes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        scan_value("<math><mi><mglyph><iframe src=i.html></iframe></mglyph></mi></math>")
+            ["iframes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        scan_value(
+            r#"<math><mi><malignmark><noframes><plaintext><mo><meta http-equiv=content-security-policy content="default-src 'none'">"#
+        )["metaCsp"],
+        json!(["default-src 'none'"])
+    );
+
+    for html in [
+        "<math><mi><keygen><mglyph><iframe src=i.html></iframe></mglyph></mi></math>",
+        "<math><mtext><td><malignmark><iframe src=i.html></iframe></malignmark></mtext></math>",
+        "<math><mo><image><mglyph><iframe src=i.html></iframe></mglyph></mo></math>",
+        "<math><mn><basefont><mglyph><iframe src=i.html></iframe></mglyph></mn></math>",
+        "<math><ms><body><mglyph><iframe src=i.html></iframe></mglyph></ms></math>",
+    ] {
+        check(html);
+        assert_eq!(
+            scan_value(html)["iframes"].as_array().unwrap().len(),
+            0,
+            "{html}"
+        );
+    }
+
+    // Negative control: a real stacking HTML child (`<span>`) leaves direct MathML text
+    // integration, so `<mglyph>` is parsed as HTML and nested HTML tags stay in HTML mode.
+    let stacking_csp = r#"<math><mi><span><mglyph><meta http-equiv=content-security-policy content="default-src 'none'"></mglyph></span></mi></math>"#;
+    check(stacking_csp);
+    assert_eq!(
+        scan_value(stacking_csp)["metaCsp"],
+        json!(["default-src 'none'"])
+    );
+    let stacking_iframe =
+        "<math><mi><span><mglyph><iframe src=i.html></iframe></mglyph></span></mi></math>";
+    assert_eq!(
+        scan_value(stacking_iframe)["iframes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn mismatched_foreign_end_tags_stay_linear() {
+    let n = 20_000;
+    let nested = format!("{}{}", "<svg>".repeat(n), "</math>".repeat(n));
+    assert_eq!(scan_value(&nested)["scripts"].as_array().unwrap().len(), 0);
+    let behind_style = format!(
+        "<svg><desc></svg></desc><style>{}{}",
+        "<svg>".repeat(n),
+        "</math>".repeat(n)
+    );
+    assert_eq!(
+        scan_value(&behind_style)["scripts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn uppercase_attrs_and_mixed_case_tags_match_lowercase_scan() {
+    let cases = [
+        (
+            r#"<div ONCLICK="f()" LANG="ja" CLASS="font-mono"><p>hi</p></div>"#,
+            r#"<div onclick="f()" lang="ja" class="font-mono"><p>hi</p></div>"#,
+        ),
+        (
+            r#"<div STYLE="font-family:monospace" XML:LANG="zh-TW">x</div>"#,
+            r#"<div style="font-family:monospace" xml:lang="zh-TW">x</div>"#,
+        ),
+        (
+            r#"<LINK REL="MODULEPRELOAD" HREF="/a.js"><IFRAME SRC="x.html"></IFRAME><META HTTP-EQUIV="Content-Security-Policy" CONTENT="default-src 'self'">"#,
+            r#"<link rel="MODULEPRELOAD" href="/a.js"><iframe src="x.html"></iframe><meta http-equiv="Content-Security-Policy" content="default-src 'self'">"#,
+        ),
+        (
+            r#"<SVG><TEXT>漢</TEXT></SVG>"#,
+            r#"<svg><text>漢</text></svg>"#,
+        ),
+    ];
+    for (upper, lower) in cases {
+        check(upper);
+        assert_eq!(scan_value(upper), scan_value(lower), "{upper}");
+    }
+}
+
+#[test]
+fn deferred_formatting_element_reconstruction_and_adoption_preserve_attrs() {
+    let cases = [
+        // Reconstructed across `<p>` implicit close with multiple attributes.
+        (
+            r#"<p><b class="x" data-k="v">one</p><p>two</b></p>"#,
+            r#"<p><b class="x" data-k="v">one</b></p><p><b class="x" data-k="v">two</b></p>"#,
+        ),
+        // Adoption agency splits `<a>` and preserves its `href` on both halves.
+        (
+            r#"<p><a href="1">x<a href="2">y</a></p>"#,
+            r#"<p><a href="1">x</a><a href="2">y</a></p>"#,
+        ),
+        // Noah's Ark clause caps identical active formatting entries at 3.
+        (
+            r#"<p><b class="a"><b class="a"><b class="a"><b class="a">one</p><p>two</p>"#,
+            r#"<p><b class="a"><b class="a"><b class="a"><b class="a">one</b></b></b></b></p><p><b class="a"><b class="a"><b class="a">two</b></b></b></p>"#,
+        ),
+    ];
+    for (input, expected_body_inner) in cases {
+        let dom = crate::DomHandle::new(input, "https://example.test/");
+        let body = dom.query_selector("body").unwrap() as u32;
+        assert_eq!(dom.inner_html(body), expected_body_inner, "{input}");
+    }
 }
