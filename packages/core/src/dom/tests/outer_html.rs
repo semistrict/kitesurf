@@ -66,7 +66,7 @@ fn utf8_source_parses_like_the_string_source() {
     let source = "<!DOCTYPE html><p>é</p>";
     let doctype_end = "<!DOCTYPE html>".len();
     let spliced = DomHandle::new_utf8(
-        source.as_bytes(),
+        source.as_bytes().to_vec(),
         doctype_end,
         "<!--marker-->",
         url,
@@ -78,13 +78,19 @@ fn utf8_source_parses_like_the_string_source() {
 
     let plain = DomHandle::new(source, url);
     assert_eq!(
-        DomHandle::new_utf8(source.as_bytes(), 0, "", url, None, None).outer_html(0),
+        DomHandle::new_utf8(source.as_bytes().to_vec(), 0, "", url, None, None).outer_html(0),
         plain.outer_html(0)
     );
     // An offset inside "é" is not a char boundary, so nothing is spliced in.
     let inside = source.find('é').expect("source has é") + 1;
-    let unspliced =
-        DomHandle::new_utf8(source.as_bytes(), inside, "<!--marker-->", url, None, None);
+    let unspliced = DomHandle::new_utf8(
+        source.as_bytes().to_vec(),
+        inside,
+        "<!--marker-->",
+        url,
+        None,
+        None,
+    );
     assert_eq!(unspliced.outer_html(0), plain.outer_html(0));
 }
 
