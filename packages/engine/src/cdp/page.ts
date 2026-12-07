@@ -43,7 +43,7 @@ import {
   DEFAULT_TTY_CELL_HEIGHT_PX,
   DEFAULT_TTY_CELL_WIDTH_PX,
 } from "../tty/nav-params.ts";
-import { navigateSourceOf } from "@kitesurf/page-script/source-scan";
+import { navigateSourceFromScan } from "@kitesurf/page-script/source-scan";
 import { ttyFocusStylesheet, ttyUaStylesheet } from "../tty/stylesheet.ts";
 import { deliverEarlyScene, earlySceneRequest, wakeSceneStream } from "./scene-stream.ts";
 import {
@@ -2746,7 +2746,7 @@ async function pushNavigateToPageScriptInner(
           tracer.getSpanContext(),
         );
       }
-      const navPromise = ps.navigate(navigateSourceOf(html), url, {
+      const navPromise = ps.navigate(navigateSourceFromScan(html, docScan.source), url, {
         cookies: initialCookies,
         ...(traced ? { traced: true } : {}),
         expectIframeInstalls: owesIframeInstalls,

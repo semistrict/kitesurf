@@ -6,6 +6,7 @@
 
 import wasmModule from "../../core/pkg/kitesurf_core_bg.wasm";
 import type { ParsedStyleSheet } from "@kitesurf/jsrpc-types/query-dom";
+import type { NavigateSourceScan } from "@kitesurf/page-script/source-scan";
 import { registerEngineWasmProbe } from "./engine-wasm-probe.ts";
 import { setDomFactory } from "./cdp/dom-release.ts";
 import { forEachUtf8Chunk } from "./utf8-chunks.ts";
@@ -126,6 +127,7 @@ export interface DocScan {
   scripts: ScannedScript[];
   iframes: ScannedIframe[];
   modulePreloads: ScannedModulePreload[];
+  source?: NavigateSourceScan;
 }
 
 // UTF-16 units encoded per scan push.

@@ -237,7 +237,7 @@ import {
   upgradePendingPromise,
   upgradeToFullFonts,
 } from "./font-loader.ts";
-import { navigateSourceOf, releaseNavigateSource } from "./source-scan.ts";
+import { navigateSourceFromScan, releaseNavigateSource } from "./source-scan.ts";
 
 // The UA stylesheet text, cached by the first enumerateStyleSheets query;
 // it never changes within an isolate.
@@ -4040,14 +4040,16 @@ function cycleCollectStatsForLog(): unknown {
 
 const EMPTY_DOCUMENT = "<html><head></head><body></body></html>";
 
-/** The navigate source: the engine's, or one built from `html` when the caller sent a string. */
+/** The navigate source: the engine's, or an empty-scan UTF-8 source for raw strings. */
 function navigateSourceFor(html: string | NavigateSource): NavigateSource {
   if (typeof html === "object" && html !== null) {
     // An empty source is the unparsed blank document; parse the canonical empty tree so it
     // still has html, head and body.
-    return html.utf8.byteLength > 0 ? html : navigateSourceOf(EMPTY_DOCUMENT);
+    return html.utf8.byteLength > 0 ? html : navigateSourceFromScan(EMPTY_DOCUMENT);
   }
-  return navigateSourceOf(typeof html === "string" && html.length > 0 ? html : EMPTY_DOCUMENT);
+  return navigateSourceFromScan(
+    typeof html === "string" && html.length > 0 ? html : EMPTY_DOCUMENT,
+  );
 }
 
 /** Logs the shape of the navigate input, not the page, under startup CDP debug. */

@@ -582,7 +582,36 @@ export function releaseNavigateSource(source: NavigateSource): void {
   }
 }
 
-/** `html` as UTF-8 with the scans PageScript runs before the parse. */
+export type NavigateSourceScan = Omit<NavigateSource, "utf8">;
+
+const EMPTY_SOURCE_SCAN: NavigateSourceScan = {
+  fonts: {
+    outline: false,
+    outlineNonLatin: false,
+    symbols: false,
+    symbols2: false,
+    math: false,
+    emoji: false,
+    cjk: false,
+    cjkRegions: [],
+    mono: false,
+    serif: false,
+    scripts: [],
+    namedRefs: false,
+  },
+  eventHandlerAttributes: false,
+  doctype: null,
+};
+
+/** Encodes `html` as UTF-8 with a precomputed Rust `DocScanner` scan (no JS HTML rescanning). */
+export function navigateSourceFromScan(html: string, scan?: NavigateSourceScan): NavigateSource {
+  return {
+    utf8: new TextEncoder().encode(html),
+    ...(scan ?? EMPTY_SOURCE_SCAN),
+  };
+}
+
+/** `html` as UTF-8 with the JS source scans (kept for pure-Node unit tests without wasm). */
 export function navigateSourceOf(html: string): NavigateSource {
   const encoder = new TextEncoder();
   const utf8 = encoder.encode(html);
