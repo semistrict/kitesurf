@@ -1,0 +1,674 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 9 Dec 2026 13:28:06 +0000
+Subject: [PATCH] Lazily parse flat style-rule declaration blocks on first read
+ or write
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ properties/declaration_block.rs | 270 +++++++++++++++++++++++++++++---
+ rule_tree/source.rs             |   2 +-
+ shared_lock.rs                  |  83 ++++++++--
+ stylesheets/mod.rs              |   1 +
+ stylesheets/rule_parser.rs      |  43 +++--
+ stylesheets/stylesheet.rs       |  23 ++-
+ stylist.rs                      |   2 +-
+ 7 files changed, 376 insertions(+), 48 deletions(-)
+
+diff --git a/properties/declaration_block.rs b/properties/declaration_block.rs
+index 28e53ab..814e753 100644
+--- a/properties/declaration_block.rs
++++ b/properties/declaration_block.rs
+@@ -27,9 +27,9 @@ use crate::rule_cache::RuleCacheConditions;
+ use crate::rule_tree::RuleCascadeFlags;
+ use crate::selector_map::PrecomputedHashSet;
+ use crate::selector_parser::SelectorImpl;
+-use crate::shared_lock::Locked;
++use crate::shared_lock::{Lockable, Locked};
+ use crate::stylesheets::container_rule::ContainerSizeQuery;
+-use crate::stylesheets::{CssRuleType, Origin, UrlExtraData};
++use crate::stylesheets::{CssRuleType, CssRuleTypes, Namespaces, Origin, UrlExtraData};
+ use crate::stylist::Stylist;
+ use crate::typed_om::TypedValueList;
+ use crate::values::computed::Context;
+@@ -46,7 +46,8 @@ use std::borrow::Cow;
+ use std::fmt::{self, Write};
+ use std::iter::Zip;
+ use std::slice::Iter;
+-use std::sync::atomic::AtomicBool;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+ use style_traits::{
+     CssString, CssStringWriter, CssWriter, ParseError, ParsingMode, StyleParseErrorKind, ToCss,
+ };
+@@ -222,6 +223,109 @@ impl<'a> Iterator for PropertyDeclarationIdSetIterator<'a> {
+     }
+ }
+
++const LAZY_READY: u8 = 0;
++const LAZY_UNPARSED: u8 = 1;
++const LAZY_PARSING: u8 = 2;
++
++struct LazyCssBuffer {
++    css: Box<str>,
++    namespaces: Namespaces,
++}
++
++/// Shared source text and stylesheet parse context for deferred flat declaration blocks.
++pub(crate) struct LazyCssSource {
++    buffer: OnceLock<LazyCssBuffer>,
++    url_data: UrlExtraData,
++    origin: Origin,
++    quirks_mode: QuirksMode,
++}
++
++/// Deferred flat style-rule declaration block waiting for first read/write access.
++pub(crate) struct LazyDeclarationBlock {
++    source: Arc<LazyCssSource>,
++    start: u32,
++    len: u32,
++    rule_types: CssRuleTypes,
++}
++
++impl LazyDeclarationBlock {
++    fn parse(&self) -> PropertyDeclarationBlock {
++        let buf = self
++            .source
++            .buffer
++            .get()
++            .expect("LazyCssSource finalized before any rule is exposed");
++        let start = self.start as usize;
++        let end = start + self.len as usize;
++        let slice = &buf.css[start..end];
++        let mut context = ParserContext::new(
++            self.source.origin,
++            &self.source.url_data,
++            Some(CssRuleType::Style),
++            ParsingMode::DEFAULT,
++            self.source.quirks_mode,
++            Cow::Borrowed(&buf.namespaces),
++            None,
++            None,
++            Default::default(),
++        );
++        context.nesting_context.rule_types = self.rule_types;
++        let mut input = Parser::new(slice);
++        parse_property_declaration_list(&mut context, &mut input, &[])
++    }
++}
++
++/// Accumulates flat style-rule declaration bodies during a single `Stylesheet::parse_rules` call.
++pub(crate) struct LazyParseState {
++    source: Arc<LazyCssSource>,
++    buf: String,
++}
++
++impl LazyParseState {
++    pub(crate) fn new(url_data: &UrlExtraData, origin: Origin, quirks_mode: QuirksMode) -> Self {
++        Self {
++            source: Arc::new(LazyCssSource {
++                buffer: OnceLock::new(),
++                url_data: url_data.clone(),
++                origin,
++                quirks_mode,
++            }),
++            buf: String::new(),
++        }
++    }
++
++    pub(crate) fn push_block(
++        &mut self,
++        body: &str,
++        rule_types: CssRuleTypes,
++    ) -> LazyDeclarationBlock {
++        // Disjoint subslices of `css` (checked `<= u32::MAX` in `Stylesheet::parse_rules`).
++        debug_assert!(self.buf.len().saturating_add(body.len()) <= u32::MAX as usize);
++        let start = self.buf.len() as u32;
++        let len = body.len() as u32;
++        if self.buf.is_empty() {
++            self.buf.reserve(4096.max(body.len()));
++        }
++        self.buf.push_str(body);
++        LazyDeclarationBlock {
++            source: self.source.clone(),
++            start,
++            len,
++            rule_types,
++        }
++    }
++
++    pub(crate) fn finish(self, namespaces: &Namespaces) {
++        if self.buf.is_empty() {
++            return;
++        }
++        let _ = self.source.buffer.set(LazyCssBuffer {
++            css: self.buf.into_boxed_str(),
++            namespaces: namespaces.clone(),
++        });
++    }
++}
++
+ /// Overridden declarations are skipped.
+ #[derive(Default, MallocSizeOf)]
+ pub struct PropertyDeclarationBlock {
+@@ -240,10 +344,121 @@ pub struct PropertyDeclarationBlock {
+     /// Set when a declaration is shared across elements and needs to be copied, even when not in
+     /// the rule tree, e.g. via the style attribute or the XUL prototype caches.
+     pub immutable: AtomicBool,
++
++    /// Deferred parsing state (`LAZY_READY`, `LAZY_UNPARSED`, or `LAZY_PARSING`).
++    #[ignore_malloc_size_of = "atomic state flag"]
++    lazy_state: AtomicU8,
++
++    /// Deferred declaration block payload; cleared once materialized.
++    #[ignore_malloc_size_of = "Arc"]
++    lazy: Option<LazyDeclarationBlock>,
++}
++
++impl Lockable for PropertyDeclarationBlock {
++    #[inline(always)]
++    #[allow(unsafe_code)]
++    unsafe fn ensure_initialized(ptr: *mut Self) {
++        // SAFETY: `ptr` is live and protected by its `SharedRwLock` guard. Only `lazy_state` is
++        // accessed here before forming `&Self` / `&mut Self`.
++        let state = unsafe { (*std::ptr::addr_of!((*ptr).lazy_state)).load(Ordering::Acquire) };
++        if state != LAZY_READY {
++            unsafe { Self::materialize_slow(ptr) };
++        }
++    }
++}
++
++impl PropertyDeclarationBlock {
++    #[cold]
++    #[inline(never)]
++    #[allow(unsafe_code)]
++    unsafe fn materialize_slow(ptr: *mut Self) {
++        struct ResetOnPanic<'a>(&'a AtomicU8);
++        impl Drop for ResetOnPanic<'_> {
++            fn drop(&mut self) {
++                self.0.store(LAZY_UNPARSED, Ordering::Release);
++            }
++        }
++
++        let state_atomic = unsafe { &*std::ptr::addr_of!((*ptr).lazy_state) };
++        loop {
++            match state_atomic.compare_exchange(
++                LAZY_UNPARSED,
++                LAZY_PARSING,
++                Ordering::Acquire,
++                Ordering::Acquire,
++            ) {
++                Ok(_) => {
++                    let reset_guard = ResetOnPanic(state_atomic);
++                    let parsed = {
++                        let lazy_ref = unsafe { &*std::ptr::addr_of!((*ptr).lazy) };
++                        lazy_ref
++                            .as_ref()
++                            .expect("LAZY_UNPARSED block must hold lazy payload")
++                            .parse()
++                    };
++                    let old_decls = unsafe {
++                        std::ptr::replace(
++                            std::ptr::addr_of_mut!((*ptr).declarations),
++                            parsed.declarations,
++                        )
++                    };
++                    let old_imp = unsafe {
++                        std::ptr::replace(
++                            std::ptr::addr_of_mut!((*ptr).declarations_importance),
++                            parsed.declarations_importance,
++                        )
++                    };
++                    let old_ids = unsafe {
++                        std::ptr::replace(
++                            std::ptr::addr_of_mut!((*ptr).property_ids),
++                            parsed.property_ids,
++                        )
++                    };
++                    let old_lazy = unsafe {
++                        std::ptr::replace(std::ptr::addr_of_mut!((*ptr).lazy), None)
++                    };
++                    state_atomic.store(LAZY_READY, Ordering::Release);
++                    std::mem::forget(reset_guard);
++                    drop((old_decls, old_imp, old_ids, old_lazy));
++                    return;
++                },
++                Err(LAZY_READY) => return,
++                Err(LAZY_PARSING) => std::hint::spin_loop(),
++                Err(_) => unreachable!("invalid PropertyDeclarationBlock lazy_state"),
++            }
++        }
++    }
++
++    #[inline]
++    #[allow(unsafe_code)]
++    pub(crate) unsafe fn len_if_parsed_raw(ptr: *const Self) -> usize {
++        let state = unsafe { (*std::ptr::addr_of!((*ptr).lazy_state)).load(Ordering::Acquire) };
++        if state != LAZY_READY {
++            return 0;
++        }
++        unsafe { (*std::ptr::addr_of!((*ptr).declarations)).len() }
++    }
++
++    #[inline]
++    pub(crate) fn new_lazy(lazy: LazyDeclarationBlock) -> Self {
++        Self {
++            declarations: ThinVec::new(),
++            declarations_importance: SmallBitVec::new(),
++            property_ids: PropertyDeclarationIdSet::default(),
++            immutable: AtomicBool::new(false),
++            lazy_state: AtomicU8::new(LAZY_UNPARSED),
++            lazy: Some(lazy),
++        }
++    }
+ }
+
+ impl to_shmem::ToShmem for PropertyDeclarationBlock {
+     fn to_shmem(&self, builder: &mut to_shmem::SharedMemoryBuilder) -> to_shmem::Result<Self> {
++        debug_assert_eq!(
++            self.lazy_state.load(Ordering::Relaxed),
++            LAZY_READY,
++            "ToShmem of an unmaterialized PropertyDeclarationBlock"
++        );
+         use std::mem::ManuallyDrop;
+         let declarations = self.declarations.to_shmem(builder)?;
+         let declarations_importance = self.declarations_importance.to_shmem(builder)?;
+@@ -255,17 +470,23 @@ impl to_shmem::ToShmem for PropertyDeclarationBlock {
+             declarations_importance: ManuallyDrop::into_inner(declarations_importance),
+             property_ids: ManuallyDrop::into_inner(property_ids),
+             immutable,
++            ..Self::default()
+         }))
+     }
+ }
+
+ impl Clone for PropertyDeclarationBlock {
+     fn clone(&self) -> Self {
++        debug_assert_eq!(
++            self.lazy_state.load(Ordering::Relaxed),
++            LAZY_READY,
++            "Clone of an unmaterialized PropertyDeclarationBlock"
++        );
+         Self {
+             declarations: self.declarations.clone(),
+             declarations_importance: self.declarations_importance.clone(),
+             property_ids: self.property_ids.clone(),
+-            immutable: AtomicBool::new(false),
++            ..Self::default()
+         }
+     }
+ }
+@@ -414,12 +635,7 @@ impl PropertyDeclarationBlock {
+     /// Create an empty block
+     #[inline]
+     pub fn new() -> Self {
+-        PropertyDeclarationBlock {
+-            declarations: ThinVec::new(),
+-            declarations_importance: SmallBitVec::new(),
+-            property_ids: PropertyDeclarationIdSet::default(),
+-            immutable: AtomicBool::new(false),
+-        }
++        Self::default()
+     }
+
+     /// Create a block with a single declaration
+@@ -432,7 +648,7 @@ impl PropertyDeclarationBlock {
+             declarations,
+             declarations_importance: SmallBitVec::from_elem(1, importance.important()),
+             property_ids,
+-            immutable: AtomicBool::new(false),
++            ..Self::default()
+         }
+     }
+
+@@ -1062,7 +1278,7 @@ impl PropertyDeclarationBlock {
+             declarations,
+             property_ids,
+             declarations_importance: SmallBitVec::from_elem(len, false),
+-            immutable: AtomicBool::new(false),
++            ..Self::default()
+         }
+     }
+
+@@ -1566,19 +1782,23 @@ impl<'i> DeclarationParserState<'i> {
+         input.parse_until_before(Delimiter::Bang, |input| {
+             PropertyDeclaration::parse_into(&mut self.declarations, id, context, input)
+         })?;
+-        self.importance = match input.try_parse(parse_important) {
+-            Ok(()) => {
+-                if !context.allows_important_declarations() {
+-                    return Err(ParseError::custom(
+-                        StyleParseErrorKind::UnexpectedImportantDeclaration,
+-                    ));
+-                }
+-                Importance::Important
+-            },
+-            Err(_) => Importance::Normal,
+-        };
+-        // In case there is still unparsed text in the declaration, we should roll back.
+-        input.expect_exhausted()?;
++        if input.is_exhausted() {
++            self.importance = Importance::Normal;
++        } else {
++            self.importance = match input.try_parse(parse_important) {
++                Ok(()) => {
++                    if !context.allows_important_declarations() {
++                        return Err(ParseError::custom(
++                            StyleParseErrorKind::UnexpectedImportantDeclaration,
++                        ));
++                    }
++                    Importance::Important
++                },
++                Err(_) => Importance::Normal,
++            };
++            // In case there is still unparsed text in the declaration, we should roll back.
++            input.expect_exhausted()?;
++        }
+         let has_parsed_declarations = self.has_parsed_declarations();
+         self.output_block
+             .extend(self.declarations.drain(), self.importance);
+diff --git a/rule_tree/source.rs b/rule_tree/source.rs
+index 463bf53..b937cae 100644
+--- a/rule_tree/source.rs
++++ b/rule_tree/source.rs
+@@ -124,7 +124,7 @@ impl StyleSource {
+             // Load before storing: the flag is never cleared, so after the first mark every
+             // store is redundant, and an unconditional store would still take the cache line
+             // exclusive and invalidate it for every other thread reading this block.
+-            let immutable = &self.0.read_unchecked().immutable;
++            let immutable = &*std::ptr::addr_of!((*self.0.data_ptr()).immutable);
+             if !immutable.load(Ordering::Relaxed) {
+                 immutable.store(true, Ordering::Relaxed);
+             }
+diff --git a/shared_lock.rs b/shared_lock.rs
+index af0ef12..a440e08 100644
+--- a/shared_lock.rs
++++ b/shared_lock.rs
+@@ -112,6 +112,41 @@ impl<'a> SharedRwLockReadGuard<'a> {
+ /// Proof that a shared lock was obtained for writing.
+ pub struct SharedRwLockWriteGuard<'a>(AtomicRefMut<'a, SomethingZeroSizedButTyped>);
+
++/// Hook invoked by `Locked::read_with` and `Locked::write_with` before forming `&T` / `&mut T`.
++pub trait Lockable {
++    /// Ensure the value behind `ptr` is initialized before a shared or exclusive reference is
++    /// formed. Implementations that mutate behind a shared lock must synchronize internally.
++    ///
++    /// # Safety
++    /// `ptr` must point to a valid, live `Self` whose `SharedRwLock` guard is currently held.
++    #[inline(always)]
++    #[allow(unsafe_code)]
++    unsafe fn ensure_initialized(_ptr: *mut Self) {}
++}
++
++macro_rules! impl_eager_lockable {
++    ($($ty:ty),* $(,)?) => {
++        $(
++            impl Lockable for $ty {}
++        )*
++    };
++}
++
++impl_eager_lockable!(
++    crate::media_queries::MediaList,
++    crate::stylesheets::CssRules,
++    crate::stylesheets::StyleRule,
++    crate::stylesheets::ImportRule,
++    crate::stylesheets::FontFaceRule,
++    crate::stylesheets::CounterStyleRule,
++    crate::stylesheets::KeyframesRule,
++    crate::stylesheets::keyframes_rule::Keyframe,
++    crate::stylesheets::PageRule,
++    crate::stylesheets::PositionTryRule,
++    crate::stylesheets::NestedDeclarationsRule,
++    Arc<crate::stylesheets::StylesheetContents>,
++);
++
+ /// Data protect by a shared lock.
+ pub struct Locked<T> {
+     shared_lock: SharedRwLock,
+@@ -123,7 +158,7 @@ pub struct Locked<T> {
+ unsafe impl<T: Send> Send for Locked<T> {}
+ unsafe impl<T: Send + Sync> Sync for Locked<T> {}
+
+-impl<T: fmt::Debug> fmt::Debug for Locked<T> {
++impl<T: fmt::Debug + Lockable> fmt::Debug for Locked<T> {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+         let guard = self.shared_lock.read();
+         self.read_with(&guard).fmt(f)
+@@ -140,6 +175,22 @@ impl<T> Locked<T> {
+         ptr::eq(self.shared_lock.ptr(), ptr)
+     }
+
++    #[inline]
++    pub(crate) fn data_ptr(&self) -> *mut T {
++        self.data.get()
++    }
++}
++
++impl<T: Lockable> Locked<T> {
++    /// Access the data for reading without verifying the lock. Use with caution.
++    pub unsafe fn read_unchecked(&self) -> &T {
++        unsafe {
++            let ptr = self.data.get();
++            T::ensure_initialized(ptr);
++            &*ptr
++        }
++    }
++
+     /// Access the data for reading.
+     pub fn read_with<'a>(&'a self, guard: &'a SharedRwLockReadGuard) -> &'a T {
+         assert!(
+@@ -155,15 +206,11 @@ impl<T> Locked<T> {
+         //
+         // * The guard guarantees that the lock is taken for reading,
+         //   and we’ve checked that it’s the correct lock.
++        // * `ensure_initialized` completes any deferred initialization before `&*ptr` is formed.
+         // * The returned reference borrows *both* the data and the guard,
+         //   so that it can outlive neither.
+-        unsafe { &*ptr }
+-    }
+-
+-    /// Access the data for reading without verifying the lock. Use with caution.
+-    pub unsafe fn read_unchecked(&self) -> &T {
+         unsafe {
+-            let ptr = self.data.get();
++            T::ensure_initialized(ptr);
+             &*ptr
+         }
+     }
+@@ -181,15 +228,33 @@ impl<T> Locked<T> {
+         //
+         // * The guard guarantees that the lock is taken for writing,
+         //   and we’ve checked that it’s the correct lock.
++        // * `ensure_initialized` completes any deferred initialization before `&mut *ptr` is formed.
+         // * The returned reference borrows *both* the data and the guard,
+         //   so that it can outlive neither.
+         // * We require a mutable borrow of the guard,
+         //   so that one write guard can only be used once at a time.
+-        unsafe { &mut *ptr }
++        unsafe {
++            T::ensure_initialized(ptr);
++            &mut *ptr
++        }
++    }
++}
++
++impl Locked<crate::properties::PropertyDeclarationBlock> {
++    /// Returns the declaration count if already parsed, or `0` without forcing lazy parsing.
++    #[inline]
++    pub fn len_if_parsed(&self, guard: &SharedRwLockReadGuard) -> usize {
++        assert!(
++            self.is_read_only_lock() || self.same_lock_as(guard.ptr()),
++            "Locked::len_if_parsed called with a guard from an unrelated SharedRwLock: {:?} vs. {:?}",
++            self.shared_lock.ptr(),
++            guard.ptr(),
++        );
++        unsafe { crate::properties::PropertyDeclarationBlock::len_if_parsed_raw(self.data.get()) }
+     }
+ }
+
+-impl<T: ToShmem> ToShmem for Locked<T> {
++impl<T: ToShmem + Lockable> ToShmem for Locked<T> {
+     fn to_shmem(&self, builder: &mut SharedMemoryBuilder) -> to_shmem::Result<Self> {
+         use std::mem::ManuallyDrop;
+
+diff --git a/stylesheets/mod.rs b/stylesheets/mod.rs
+index eceb49f..54d8e0b 100644
+--- a/stylesheets/mod.rs
++++ b/stylesheets/mod.rs
+@@ -806,6 +806,7 @@ impl CssRule {
+             wants_first_declaration_block: false,
+             error_reporting_state: Default::default(),
+             rules: Default::default(),
++            lazy_parse: None,
+         };
+
+         if input
+diff --git a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
+index 4349f50..8991cee 100644
+--- a/stylesheets/rule_parser.rs
++++ b/stylesheets/rule_parser.rs
+@@ -12,7 +12,8 @@ use crate::font_face::parse_font_face_block;
+ use crate::media_queries::MediaList;
+ use crate::parser::{Parse, ParserContext};
+ use crate::properties::declaration_block::{
+-    DeclarationParserState, PropertyDeclarationBlock, parse_property_declaration_list,
++    DeclarationParserState, LazyParseState, PropertyDeclarationBlock,
++    parse_property_declaration_list,
+ };
+ use crate::properties_and_values::rule::{PropertyRuleName, parse_property_block};
+ use crate::selector_parser::{SelectorImpl, SelectorParser};
+@@ -121,6 +122,8 @@ pub struct TopLevelRuleParser<'a, 'i> {
+     pub error_reporting_state: Vec<SelectorList<SelectorImpl>>,
+     /// The rules we've parsed so far.
+     pub rules: Vec<CssRule>,
++    /// Deferred flat style-rule declaration-block accumulator, if enabled for this parse.
++    pub(crate) lazy_parse: Option<LazyParseState>,
+ }
+
+ impl<'a, 'i> TopLevelRuleParser<'a, 'i> {
+@@ -1139,21 +1142,39 @@ impl<'a, 'i> QualifiedRuleParser<'i> for NestedRuleParser<'a, 'i> {
+             self.handle_error_reporting_selectors_pre(start, &selectors);
+         }
+         self.flush_declarations();
+-        let result = self.parse_nested(input, CssRuleType::Style, true);
+-        if reporting_errors {
+-            self.handle_error_reporting_selectors_post();
+-        }
+-        let block = Arc::new(self.shared_lock.wrap(result.first_declaration_block));
++        let (decl_block, nested_rules) = if !reporting_errors
++            && self.lazy_parse.is_some()
++            && let Some(body) = input.try_skip_flat_curly_block()
++        {
++            let top = &mut **self;
++            let mut rule_types = top.context.nesting_context.rule_types;
++            rule_types.insert(CssRuleType::Style);
++            let decl_block = if body.as_bytes().iter().all(u8::is_ascii_whitespace) {
++                PropertyDeclarationBlock::new()
++            } else {
++                let lp = top.lazy_parse.as_mut().expect("checked above");
++                PropertyDeclarationBlock::new_lazy(lp.push_block(body, rule_types))
++            };
++            (decl_block, None)
++        } else {
++            let result = self.parse_nested(input, CssRuleType::Style, true);
++            if reporting_errors {
++                self.handle_error_reporting_selectors_post();
++            }
++            let nested = if result.rules.is_empty() {
++                None
++            } else {
++                Some(CssRules::new(result.rules, self.shared_lock))
++            };
++            (result.first_declaration_block, nested)
++        };
+         let top = &mut **self;
++        let block = Arc::new(top.shared_lock.wrap(decl_block));
+         top.rules
+             .push(CssRule::Style(Arc::new(top.shared_lock.wrap(StyleRule {
+                 selectors,
+                 block,
+-                rules: if result.rules.is_empty() {
+-                    None
+-                } else {
+-                    Some(CssRules::new(result.rules, top.shared_lock))
+-                },
++                rules: nested_rules,
+                 source_location,
+             }))));
+         Ok(())
+diff --git a/stylesheets/stylesheet.rs b/stylesheets/stylesheet.rs
+index 44f77b9..39676d9 100644
+--- a/stylesheets/stylesheet.rs
++++ b/stylesheets/stylesheet.rs
+@@ -9,6 +9,7 @@ use crate::device::Device;
+ use crate::error_reporting::{ContextualParseError, ParseErrorReporter};
+ use crate::media_queries::MediaList;
+ use crate::parser::ParserContext;
++use crate::properties::declaration_block::LazyParseState;
+ use crate::shared_lock::{DeepCloneWithLock, Locked};
+ use crate::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
+ use crate::stylesheets::loader::StylesheetLoader;
+@@ -90,7 +91,11 @@ impl StylesheetContents {
+             stylesheet_loader,
+             error_reporter,
+             quirks_mode,
+-            Some(&use_counters),
++            if cfg!(feature = "gecko") {
++                Some(&use_counters)
++            } else {
++                None
++            },
+             allow_import_rules,
+             sanitization_data,
+         );
+@@ -443,6 +448,17 @@ impl Stylesheet {
+             /* attr_taint */ Default::default(),
+         );
+
++        let lazy_parse = if css.len() >= 256
++            && u32::try_from(css.len()).is_ok()
++            && error_reporter.is_none()
++            && use_counters.is_none()
++            && sanitization_data.is_none()
++        {
++            Some(LazyParseState::new(url_data, origin, quirks_mode))
++        } else {
++            None
++        };
++
+         let mut rule_parser = TopLevelRuleParser {
+             shared_lock,
+             loader: stylesheet_loader,
+@@ -456,6 +472,7 @@ impl Stylesheet {
+             wants_first_declaration_block: false,
+             error_reporting_state: Default::default(),
+             rules: Vec::new(),
++            lazy_parse,
+         };
+
+         {
+@@ -483,6 +500,10 @@ impl Stylesheet {
+             }
+         }
+
++        if let Some(lazy_parse) = rule_parser.lazy_parse.take() {
++            lazy_parse.finish(&rule_parser.context.namespaces);
++        }
++
+         let source_map_url = input.current_source_map_url().map(String::from);
+         let source_url = input.current_source_url().map(String::from);
+         rule_parser.rules.shrink_to_fit();
+diff --git a/stylist.rs b/stylist.rs
+index df56197..66afaca 100644
+--- a/stylist.rs
++++ b/stylist.rs
+@@ -3975,7 +3975,7 @@ impl CascadeData {
+         quirks_mode: QuirksMode,
+         mut collected_scope_dependencies: Option<&mut Vec<Dependency>>,
+     ) -> Result<(), AllocErr> {
+-        self.num_declarations += declarations.read_with(guard).len();
++        self.num_declarations += declarations.len_if_parsed(guard);
+         for selector in selectors.slice() {
+             self.num_selectors += 1;
+

@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 10 Dec 2026 17:00:12 +0000
+Subject: [PATCH] Add try_skip_flat_curly_block with wasm32 SIMD128 scanning
+ for lazy CSS parsing
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/parser.rs    |  11 ++
+ src/tokenizer.rs | 292 +++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 303 insertions(+)
+
+diff --git a/src/parser.rs b/src/parser.rs
+index 9fe2599..f5406f3 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -431,6 +431,17 @@ impl<'i> Parser<'i> {
+         result
+     }
+
++    /// Skips a flat `{ ... }` block body containing no nested `{`, `@`, escapes, or unbalanced
++    /// delimiters, returning its inner slice and leaving the parser positioned before `}`.
++    /// Returns `None` without modifying parser state if the block needs full tokenization.
++    #[inline]
++    pub fn try_skip_flat_curly_block(&mut self) -> Option<&'i str> {
++        if self.at_start_of.is_some() || self.stop_before != ClosingDelimiter::CloseCurlyBracket {
++            return None;
++        }
++        let slice = self.tokenizer.try_skip_flat_curly_block()?;
++        Some(slice)
++    }
+
+     /// Returns the next byte before any `stop_before` delimiter if no block skip is pending.
+     #[inline]
+diff --git a/src/tokenizer.rs b/src/tokenizer.rs
+index bb3dfe9..0d5bb04 100644
+--- a/src/tokenizer.rs
++++ b/src/tokenizer.rs
+@@ -574,6 +574,298 @@ impl<'a> Tokenizer<'a> {
+         }
+     }
+
++    pub(crate) fn try_skip_flat_curly_block(&mut self) -> Option<&'a str> {
++        if self.arbitrary_substitution_functions != SeenStatus::DontCare {
++            return None;
++        }
++        let bytes = self.input.as_bytes();
++        let len = bytes.len();
++        let start = self.position;
++        let mut pos = start;
++        let mut line_num = self.current_line_number;
++        let mut line_start = self.current_line_start_position;
++        let mut stack = [0u8; 16];
++        let mut depth: usize = 0;
++
++        while pos < len {
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            if bytes[pos] < 0x80 && len - pos >= 16 {
++                pos = skip_plain_flat_block_simd(bytes, pos);
++                if pos >= len {
++                    break;
++                }
++            }
++            while pos < len && IS_PLAIN_FLAT_BLOCK_BYTE[bytes[pos] as usize] {
++                pos += 1;
++            }
++            if pos >= len {
++                break;
++            }
++
++            let b = bytes[pos];
++            match b {
++                b'}' => {
++                    if depth != 0 {
++                        return None;
++                    }
++                    self.position = pos;
++                    self.current_line_number = line_num;
++                    self.current_line_start_position = line_start;
++                    return Some(&self.input[start..pos]);
++                }
++                b'{' | b'@' | b'\\' => return None,
++                b'(' => {
++                    if pos >= start + 3
++                        && bytes[pos - 3..pos].eq_ignore_ascii_case(b"url")
++                        && (pos - 3 == start
++                            || (!IS_SIMPLE_NAME_BYTE[bytes[pos - 4] as usize]
++                                && bytes[pos - 4] < 0x80
++                                && !matches!(bytes[pos - 4], b'#' | 0)))
++                    {
++                        let mut p = pos + 1;
++                        while p < len && matches!(bytes[p], b' ' | b'\t') {
++                            p += 1;
++                        }
++                        if p >= len {
++                            return None;
++                        }
++                        if matches!(bytes[p], b'"' | b'\'') {
++                            if depth == stack.len() {
++                                return None;
++                            }
++                            stack[depth] = b')';
++                            depth += 1;
++                            pos = p;
++                        } else if skip_flat_block_unquoted_url(bytes, &mut p) {
++                            pos = p;
++                        } else {
++                            return None;
++                        }
++                    } else {
++                        if depth == stack.len() {
++                            return None;
++                        }
++                        stack[depth] = b')';
++                        depth += 1;
++                        pos += 1;
++                    }
++                }
++                b'[' => {
++                    if depth == stack.len() {
++                        return None;
++                    }
++                    stack[depth] = b']';
++                    depth += 1;
++                    pos += 1;
++                }
++                b')' | b']' => {
++                    if depth == 0 || stack[depth - 1] != b {
++                        return None;
++                    }
++                    depth -= 1;
++                    pos += 1;
++                }
++                b'"' | b'\'' => {
++                    if !skip_flat_block_string(bytes, &mut pos, &mut line_start, b) {
++                        return None;
++                    }
++                }
++                b'/' => {
++                    if pos + 1 < len && bytes[pos + 1] == b'*' {
++                        if !skip_flat_block_comment(bytes, &mut pos, &mut line_num, &mut line_start)
++                        {
++                            return None;
++                        }
++                    } else {
++                        pos += 1;
++                    }
++                }
++                b'\n' | b'\r' | b'\x0C' => {
++                    skip_flat_newline(bytes, &mut pos, &mut line_num, &mut line_start);
++                }
++                _ => {
++                    while pos < len && bytes[pos] >= 0x80 {
++                        adjust_utf16_line_start(bytes[pos], &mut line_start);
++                        pos += 1;
++                    }
++                }
++            }
++        }
++
++        None
++    }
++}
++
++#[inline(always)]
++fn adjust_utf16_line_start(b: u8, line_start: &mut usize) {
++    if b & 0xF0 == 0xF0 {
++        *line_start = line_start.wrapping_sub(1);
++    } else if b & 0xC0 == 0x80 {
++        *line_start = line_start.wrapping_add(1);
++    }
++}
++
++#[inline(always)]
++fn skip_flat_newline(bytes: &[u8], pos: &mut usize, line_num: &mut u32, line_start: &mut usize) {
++    let b = bytes[*pos];
++    *pos += 1;
++    if b == b'\r' && bytes.get(*pos) == Some(&b'\n') {
++        *pos += 1;
++    }
++    *line_num += 1;
++    *line_start = *pos;
++}
++
++static IS_PLAIN_FLAT_BLOCK_BYTE: [bool; 256] = {
++    let mut table = [false; 256];
++    let mut i = 0usize;
++    while i < 128 {
++        table[i] = !matches!(
++            i as u8,
++            b'\n'
++                | b'\r'
++                | b'\x0C'
++                | b'"'
++                | b'\''
++                | b'('
++                | b')'
++                | b'/'
++                | b'@'
++                | b'['
++                | b'\\'
++                | b']'
++                | b'{'
++                | b'}'
++        );
++        i += 1;
++    }
++    table
++};
++
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline]
++fn skip_plain_flat_block_simd(bytes: &[u8], mut pos: usize) -> usize {
++    use core::arch::wasm32::{
++        i8x16_bitmask, i8x16_eq, u8x16, u8x16_shr, u8x16_splat, u8x16_swizzle, v128_and,
++    };
++    let len = bytes.len();
++    let mask0f = u8x16_splat(0x0F);
++    let zero = u8x16_splat(0);
++    // High-nibble class masks: 0 -> \n/\f/\r, 2 -> "'()/, 4 -> @, 5 -> [\\], 7 -> {}, 8..15 -> non-ASCII.
++    let hi_lut = u8x16(
++        0x01, 0x00, 0x02, 0x00, 0x04, 0x08, 0x00, 0x10, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
++        0x20,
++    );
++    let lo_lut = u8x16(
++        0x24, 0x20, 0x22, 0x20, 0x20, 0x20, 0x20, 0x22, 0x22, 0x22, 0x21, 0x38, 0x29, 0x39, 0x20,
++        0x22,
++    );
++    while pos + 16 <= len {
++        let Ok(arr) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
++            break;
++        };
++        let v = load_v128(arr);
++        let lo_cls = u8x16_swizzle(lo_lut, v128_and(v, mask0f));
++        let hi_cls = u8x16_swizzle(hi_lut, u8x16_shr(v, 4));
++        let special = v128_and(lo_cls, hi_cls);
++        let mask = !i8x16_bitmask(i8x16_eq(special, zero));
++        if mask != 0 {
++            return pos + mask.trailing_zeros() as usize;
++        }
++        pos += 16;
++    }
++    pos
++}
++
++#[inline]
++fn skip_flat_block_string(
++    bytes: &[u8],
++    pos: &mut usize,
++    line_start: &mut usize,
++    quote: u8,
++) -> bool {
++    let len = bytes.len();
++    let mut p = *pos + 1;
++    while p < len {
++        let sb = bytes[p];
++        if sb == quote {
++            *pos = p + 1;
++            return true;
++        }
++        if sb == b'\\' {
++            if p + 1 >= len {
++                return false;
++            }
++            let next = bytes[p + 1];
++            if matches!(next, b'\n' | b'\r' | b'\x0C') || next >= 0x80 {
++                return false;
++            }
++            p += 2;
++        } else if matches!(sb, b'\n' | b'\r' | b'\x0C') {
++            return false;
++        } else {
++            adjust_utf16_line_start(sb, line_start);
++            p += 1;
++        }
++    }
++    false
++}
++
++#[cold]
++#[inline(never)]
++fn skip_flat_block_comment(
++    bytes: &[u8],
++    pos: &mut usize,
++    line_num: &mut u32,
++    line_start: &mut usize,
++) -> bool {
++    let len = bytes.len();
++    let mut p = *pos + 2;
++    if p < len && matches!(bytes[p], b'#' | b'@') {
++        return false;
++    }
++    while p < len {
++        let cb = bytes[p];
++        if cb == b'*' && p + 1 < len && bytes[p + 1] == b'/' {
++            *pos = p + 2;
++            return true;
++        }
++        if matches!(cb, b'\n' | b'\r' | b'\x0C') {
++            skip_flat_newline(bytes, &mut p, line_num, line_start);
++        } else {
++            adjust_utf16_line_start(cb, line_start);
++            p += 1;
++        }
++    }
++    false
++}
++
++#[inline]
++fn skip_flat_block_unquoted_url(bytes: &[u8], pos: &mut usize) -> bool {
++    let len = bytes.len();
++    let mut p = *pos;
++    while p < len {
++        match bytes[p] {
++            b')' => {
++                *pos = p + 1;
++                return true;
++            }
++            b' ' | b'\t' => {
++                while p < len && matches!(bytes[p], b' ' | b'\t') {
++                    p += 1;
++                }
++                if p < len && bytes[p] == b')' {
++                    *pos = p + 1;
++                    return true;
++                }
++                return false;
++            }
++            b'(' | b'"' | b'\'' | b'\\' | b'{' | b'}' | b'@' => return false,
++            0x21..=0x7E => p += 1,
++            _ => return false,
++        }
++    }
++    false
+ }
+
+ /// A position from the start of the input, counted in UTF-8 bytes.

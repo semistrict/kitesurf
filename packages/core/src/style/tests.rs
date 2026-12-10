@@ -19,6 +19,7 @@ mod font_family_parse;
 mod focus_pseudoclass;
 mod has_invalidation;
 mod insertion_invalidation;
+mod lazy_css_parse;
 mod link_style_sharing;
 mod resolved_transform;
 mod single_value_used;

@@ -1166,14 +1166,14 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock df783e80255d26652defdf1c5a09685e2d528bc635e6d029e7e4d1d711a93ff9",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 552b5973955c3c51cc700da91e0d696d81fd018af9d08adad3f6cb51809955ff",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json e490675f2095187ea4121a6a4129f6a707cfeef5e9d7b8a334ddf636b9b89894",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml fa5248ee02d050105c78e0ad814f252e2e8e708326216e79de64f603efd1437d",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 6872b8a0e808d105d76d7a41d7de7235a79cbe463a0f8aa9e25e32cd0f689d56",
           "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock e8ebbc81c406e509d52cd70d5a2600b06f9c3e810df74303a351916adc855aa2",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 0426ea0a21734622119bebc99f73e9c45b007f89519a8a920f1c513e4c02f8e4",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json e490675f2095187ea4121a6a4129f6a707cfeef5e9d7b8a334ddf636b9b89894",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 3f247dc312a3ce662fd21e86a5dd22312f5515664dd88969b728b5d796aff439",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 6872b8a0e808d105d76d7a41d7de7235a79cbe463a0f8aa9e25e32cd0f689d56",
           "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock 7c9990ae31eafe90045b8f8344778ff66c06f3e3bb10f0d125cc698fa9442b24",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 01dbad2f213a760d857558f7b9f84df25ba2b27d872657fce0c20b47d694a4de",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json e490675f2095187ea4121a6a4129f6a707cfeef5e9d7b8a334ddf636b9b89894",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 8a57eda898ec0b0bc7370ca7eb334e43ec7f2155585a9c59210888c8280769d2",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 6872b8a0e808d105d76d7a41d7de7235a79cbe463a0f8aa9e25e32cd0f689d56",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -2372,7 +2372,8 @@
                 "-p1"
               ],
               "patches": [
-                "@@//scripts:patches/cssparser-0.38.0/0001-Fast-path-tokenizer-scanning-selector-peeks-and-comm.patch"
+                "@@//scripts:patches/cssparser-0.38.0/0001-Fast-path-tokenizer-scanning-selector-peeks-and-comm.patch",
+                "@@//scripts:patches/cssparser-0.38.0/0002-Add-try_skip_flat_curly_block-with-wasm32-SIMD128-sc.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
@@ -5464,7 +5465,8 @@
                 "@@//scripts:patches/stylo-0.24.0/0042-borders-add-the-box-shadow-longhands.patch",
                 "@@//scripts:patches/stylo-0.24.0/0043-Add-bounded-O-1-cross-depth-rule-node-style-cache-fo.patch",
                 "@@//scripts:patches/stylo-0.24.0/0044-Avoid-interning-DOM-id-attributes-during-Stylo-match.patch",
-                "@@//scripts:patches/stylo-0.24.0/0045-Shrink-ServoRestyleDamage-to-u8-so-style-data-Elemen.patch"
+                "@@//scripts:patches/stylo-0.24.0/0045-Shrink-ServoRestyleDamage-to-u8-so-style-data-Elemen.patch",
+                "@@//scripts:patches/stylo-0.24.0/0046-Lazily-parse-flat-style-rule-declaration-blocks-on-f.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "bcaf37ee278f57db8274561000dd859cb94d82871fbfde34bbf3045914855376",
