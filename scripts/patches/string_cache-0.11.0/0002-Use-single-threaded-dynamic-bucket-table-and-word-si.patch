@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 9 Dec 2026 11:06:26 +0000
+Subject: [PATCH] Use single-threaded dynamic bucket table and word-sized
+ equality on wasm32
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/dynamic_set.rs | 228 ++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 226 insertions(+), 2 deletions(-)
+
+diff --git a/src/dynamic_set.rs b/src/dynamic_set.rs
+index 19ffb72..fe2ee27 100644
+--- a/src/dynamic_set.rs
++++ b/src/dynamic_set.rs
+@@ -7,27 +7,34 @@
+ // option. This file may not be copied, modified, or distributed
+ // except according to those terms.
+
++#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+ use parking_lot::Mutex;
+ use std::borrow::Cow;
+ use std::cell::UnsafeCell;
+ use std::ptr::NonNull;
++#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+ use std::sync::OnceLock;
+ use std::sync::atomic::AtomicIsize;
+ use std::sync::atomic::Ordering::SeqCst;
+
+ const NB_BUCKETS: usize = 1 << 12; // 4096
++#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+ const BUCKET_MASK: u64 = (1 << 12) - 1;
+
++#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+ pub(crate) struct Set {
+     buckets: Box<[Mutex<Option<NonNull<Entry>>>]>,
+ }
+
++#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++pub(crate) struct Set;
++
+ pub(crate) struct Entry {
+     // These fields can be accessed freely by `Atom` methods
+     pub(crate) string: Box<str>,
+     pub(crate) hash: u64,
+     pub(crate) ref_count: AtomicIsize,
+-    // This field is protected by a `Mutex` in `Set`
++    // This field is protected by a `Mutex` in `Set` (or single-threaded TLS on wasm32)
+     next_in_bucket: UnsafeCell<Option<NonNull<Entry>>>,
+ }
+
+@@ -37,9 +44,12 @@ pub(crate) struct Entry {
+ unsafe impl Send for Entry {}
+ unsafe impl Sync for Entry {}
+
++#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+ unsafe impl Send for Set {}
++#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+ unsafe impl Sync for Set {}
+
++#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+ pub(crate) fn dynamic_set() -> &'static Set {
+     // NOTE: Using const initialization for buckets breaks the small-stack test.
+     static DYNAMIC_SET: OnceLock<Set> = OnceLock::new();
+@@ -50,6 +60,217 @@ pub(crate) fn dynamic_set() -> &'static Set {
+     })
+ }
+
++#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++struct WasmSet {
++    buckets: Vec<Option<NonNull<Entry>>>,
++    len: usize,
++}
++
++#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++thread_local! {
++    static WASM_DYNAMIC_SET: std::cell::RefCell<WasmSet> = const {
++        std::cell::RefCell::new(WasmSet {
++            buckets: Vec::new(),
++            len: 0,
++        })
++    };
++}
++
++#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++#[inline(always)]
++pub(crate) fn dynamic_set() -> &'static Set {
++    static DYNAMIC_SET: Set = Set;
++    &DYNAMIC_SET
++}
++
++#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++#[cold]
++#[inline(never)]
++fn resize_wasm_buckets(new_cap: usize) {
++    debug_assert!(new_cap.is_power_of_two());
++    // Allocate the new bucket table outside the RefCell borrow so allocator hooks
++    // can never re-enter `WASM_DYNAMIC_SET`.
++    let new_buckets = vec![None; new_cap];
++    let mask = new_cap - 1;
++    let old_buckets = WASM_DYNAMIC_SET.with(|cell| {
++        let mut set = cell.borrow_mut();
++        if set.buckets.len() == new_cap {
++            return new_buckets;
++        }
++        let old = std::mem::replace(&mut set.buckets, new_buckets);
++        for head in &old {
++            let mut ptr = *head;
++            while let Some(entry_ptr) = ptr {
++                // SAFETY: Every pointer in `old` is a live `Entry` owned by this set.
++                let entry = unsafe { entry_ptr.as_ref() };
++                // SAFETY: Single-threaded wasm32 and we hold exclusive access to `WASM_DYNAMIC_SET`.
++                let next = unsafe { entry.next_in_bucket.get().read() };
++                let idx = (entry.hash as usize) & mask;
++                unsafe { entry.next_in_bucket.get().write(set.buckets[idx]) };
++                set.buckets[idx] = Some(entry_ptr);
++                ptr = next;
++            }
++        }
++        old
++    });
++    drop(old_buckets);
++}
++
++#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++#[inline]
++fn bytes_eq_fast(a: &[u8], b: &[u8]) -> bool {
++    let len = a.len();
++    if len != b.len() {
++        return false;
++    }
++    if len < 8 {
++        return a == b;
++    }
++    let mut i = 0;
++    while i + 8 <= len {
++        let (Ok(x), Ok(y)) = (
++            <[u8; 8]>::try_from(&a[i..i + 8]),
++            <[u8; 8]>::try_from(&b[i..i + 8]),
++        ) else {
++            return false;
++        };
++        if u64::from_ne_bytes(x) != u64::from_ne_bytes(y) {
++            return false;
++        }
++        i += 8;
++    }
++    let t = len - 8;
++    let (Ok(x), Ok(y)) = (<[u8; 8]>::try_from(&a[t..]), <[u8; 8]>::try_from(&b[t..])) else {
++        return false;
++    };
++    u64::from_ne_bytes(x) == u64::from_ne_bytes(y)
++}
++
++#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++#[cold]
++#[inline(never)]
++fn insert_wasm_miss(string: Cow<str>, hash: u64) -> NonNull<Entry> {
++    // Allocate `Entry` and its `Box<str>` outside the RefCell borrow.
++    let owned = string.into_owned().into_boxed_str();
++    let entry = Box::new(Entry {
++        next_in_bucket: UnsafeCell::new(None),
++        hash,
++        ref_count: AtomicIsize::new(1),
++        string: owned,
++    });
++    let new_ptr = NonNull::from(Box::leak(entry));
++
++    let grow_to = WASM_DYNAMIC_SET.with(|cell| {
++        let set = cell.borrow();
++        let cap = set.buckets.len();
++        if cap == 0 {
++            NB_BUCKETS
++        } else if set.len >= cap {
++            cap.saturating_mul(2)
++        } else {
++            0
++        }
++    });
++    if grow_to > 0 {
++        resize_wasm_buckets(grow_to);
++    }
++
++    // Re-check in case an allocator hook interned the same string during allocation/resize.
++    let new_string = unsafe { new_ptr.as_ref() }.string.as_ref();
++    if let Some(hit) = find_wasm_existing(new_string, hash) {
++        // SAFETY: `new_ptr` was never linked into the table; drop outside the RefCell borrow.
++        drop(unsafe { Box::from_raw(new_ptr.as_ptr()) });
++        return hit;
++    }
++
++    WASM_DYNAMIC_SET.with(|cell| {
++        let mut set = cell.borrow_mut();
++        let mask = set.buckets.len().wrapping_sub(1);
++        let bucket = &mut set.buckets[(hash as usize) & mask];
++        // SAFETY: `new_ptr` is not yet linked, and we hold exclusive access to the set.
++        unsafe { new_ptr.as_ref().next_in_bucket.get().write(*bucket) };
++        *bucket = Some(new_ptr);
++        set.len += 1;
++    });
++    new_ptr
++}
++
++#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++#[inline]
++fn find_wasm_existing(string: &str, hash: u64) -> Option<NonNull<Entry>> {
++    WASM_DYNAMIC_SET.with(|cell| {
++        let set = cell.borrow();
++        let mask = set.buckets.len().wrapping_sub(1);
++        let Some(&head) = set.buckets.get((hash as usize) & mask) else {
++            return None;
++        };
++        let mut ptr = head;
++        while let Some(entry_ptr) = ptr {
++            // SAFETY: `entry_ptr` is a live `Entry` in this single-threaded set.
++            let entry = unsafe { entry_ptr.as_ref() };
++            if entry.hash == hash && bytes_eq_fast(entry.string.as_bytes(), string.as_bytes()) {
++                if entry.ref_count.fetch_add(1, SeqCst) == isize::MAX {
++                    std::process::abort();
++                }
++                return Some(entry_ptr);
++            }
++            // SAFETY: Single-threaded wasm32 and `WASM_DYNAMIC_SET` is borrowed.
++            ptr = unsafe { entry.next_in_bucket.get().read() };
++        }
++        None
++    })
++}
++
++#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++impl Set {
++    pub(crate) fn insert(&self, string: Cow<str>, hash: u64) -> NonNull<Entry> {
++        if let Some(hit) = find_wasm_existing(&string, hash) {
++            return hit;
++        }
++        insert_wasm_miss(string, hash)
++    }
++
++    pub(crate) fn remove(&self, ptr: *mut Entry) {
++        // SAFETY: The caller provides a pointer derived from a valid Atom with ref_count == 0.
++        let hash = unsafe { (*ptr).hash };
++        debug_assert!(unsafe { (*ptr).ref_count.load(SeqCst) } == 0);
++        let (unlinked, shrink_to) = WASM_DYNAMIC_SET.with(|cell| {
++            let mut set = cell.borrow_mut();
++            let cap = set.buckets.len();
++            if cap == 0 {
++                return (None, 0);
++            }
++            let mask = cap - 1;
++            let idx = (hash as usize) & mask;
++            let mut current: &mut Option<NonNull<Entry>> = &mut set.buckets[idx];
++            while let Some(entry_ptr) = *current {
++                if entry_ptr.as_ptr() == ptr {
++                    let next = unsafe { entry_ptr.as_ref().next_in_bucket.get().read() };
++                    *current = next;
++                    set.len -= 1;
++                    let shrink_to = if cap > NB_BUCKETS && set.len < cap / 8 {
++                        (cap / 2).max(NB_BUCKETS)
++                    } else {
++                        0
++                    };
++                    return (Some(entry_ptr.as_ptr()), shrink_to);
++                }
++                let entry = unsafe { entry_ptr.as_ref() };
++                current = unsafe { &mut *entry.next_in_bucket.get() };
++            }
++            (None, 0)
++        });
++        if let Some(raw) = unlinked {
++            // SAFETY: Unlinked from the set with ref_count == 0; deallocate outside RefCell.
++            drop(unsafe { Box::from_raw(raw) });
++        }
++        if shrink_to > 0 {
++            resize_wasm_buckets(shrink_to);
++        }
++    }
++}
++
++#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+ impl Set {
+     pub(crate) fn insert(&self, string: Cow<str>, hash: u64) -> NonNull<Entry> {
+         let bucket_index = (hash & BUCKET_MASK) as usize;
+@@ -125,7 +346,10 @@ impl Set {
+     }
+ }
+
+-#[cfg(feature = "malloc_size_of")]
++#[cfg(all(
++    feature = "malloc_size_of",
++    not(all(target_arch = "wasm32", not(target_feature = "atomics")))
++))]
+ pub fn malloc_size_of_dynamic_set(ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+     let mut sum = 0;
+     for bucket in &dynamic_set().buckets {

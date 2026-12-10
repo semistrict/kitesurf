@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 10 Dec 2026 17:01:30 +0000
+Subject: [PATCH] Avoid O(S*N) DOM walk in next_stylesheet_in_scope
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/document.rs | 147 +++++++++++++++++++++++++++++++++++++++---------
+ src/mutator.rs  |   8 ++-
+ 2 files changed, 127 insertions(+), 28 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index 6e2811d..e6a5dd0 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -785,6 +785,9 @@ pub struct BaseDocument {
+     // Some(id) = that shadow root) so removal targets the right set:
+     // a <style> can be processed detached first and scoped later.
+     pub(crate) nodes_to_stylesheet: BTreeMap<NodeId, (DocumentStyleSheet, Option<NodeId>)>,
++    /// Tree-order rightmost document-scoped stylesheet node, when known.
++    /// Cleared on stylesheet unload or subtree reposition.
++    pub(crate) doc_last_stylesheet: Option<NodeId>,
+     /// Incremented whenever `nodes_to_stylesheet` changes (a stylesheet is
+     /// added, replaced or removed), so that CSSOM wrappers can detect that
+     /// their cached rule data is stale.
+@@ -1174,6 +1177,7 @@ impl BaseDocument {
+             slot_assignments_dirty: true,
+             signal_slots: Vec::new(),
+             nodes_to_stylesheet: BTreeMap::new(),
++            doc_last_stylesheet: None,
+             stylesheet_generation: 0,
+             font_ctx,
+             #[cfg(feature = "parallel-construct")]
+@@ -2986,7 +2990,12 @@ impl BaseDocument {
+         if let Some((old_sheet, old_scope)) = old {
+             match old_scope {
+                 Some(shadow_root_id) => self.remove_shadow_stylesheet(shadow_root_id, old_sheet),
+-                None => self.stylist.remove_stylesheet(old_sheet, &self.guard.read()),
++                None => {
++                    if shadow_scope.is_some() && self.doc_last_stylesheet == Some(node_id) {
++                        self.doc_last_stylesheet = None;
++                    }
++                    self.stylist.remove_stylesheet(old_sheet, &self.guard.read());
++                }
+             }
+         }
+
+@@ -3027,7 +3036,25 @@ impl BaseDocument {
+         // order: a `<style>` reparse or an adopted-sheet mirror that moves in
+         // the DOM keeps its node id, so node-id order stops matching tree
+         // order as soon as the sheet moves.
+-        let insertion_point = self.next_document_stylesheet(node_id);
++        let in_doc = self.nodes[node_id].flags.is_in_document();
++        let is_after_last = in_doc
++            && match self.doc_last_stylesheet {
++                Some(last_id) => {
++                    last_id == node_id
++                        || self.node_is_strictly_after(node_id, last_id, self.root_node_id)
++                }
++                None => false,
++            };
++        let insertion_point = if is_after_last {
++            self.doc_last_stylesheet = Some(node_id);
++            None
++        } else {
++            let next = self.next_document_stylesheet(node_id);
++            if next.is_none() && in_doc {
++                self.doc_last_stylesheet = Some(node_id);
++            }
++            next
++        };
+
+         if let Some(insertion_point) = insertion_point {
+             self.stylist.insert_stylesheet_before(
+@@ -3065,40 +3092,105 @@ impl BaseDocument {
+         self.next_stylesheet_in_scope(node_id, None, self.root_node_id)
+     }
+
++    /// Ancestors of `id` from `stop` down to `id`, never crossing a nested `ShadowRoot`.
++    /// Uses inline storage up to depth 32 and spills to the heap for deeper trees.
++    fn ancestor_chain_to_stop(
++        &self,
++        id: NodeId,
++        stop: NodeId,
++        out: &mut smallvec::SmallVec<[NodeId; 32]>,
++    ) -> bool {
++        out.clear();
++        let mut cur = id;
++        loop {
++            let Some(node) = self.nodes.get(cur) else {
++                return false;
++            };
++            out.push(cur);
++            if cur == stop {
++                out.reverse();
++                return true;
++            }
++            if matches!(node.data, NodeData::ShadowRoot(_)) {
++                return false;
++            }
++            let Some(parent) = node.parent_id() else {
++                return false;
++            };
++            cur = parent;
++        }
++    }
++
++    fn cmp_chains_in_tree_order(&self, a: &[NodeId], b: &[NodeId]) -> std::cmp::Ordering {
++        let common = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
++        if common == a.len() || common == b.len() {
++            return a.len().cmp(&b.len());
++        }
++        let pos_a = self.nodes.get(a[common]).and_then(|n| n.child_index());
++        let pos_b = self.nodes.get(b[common]).and_then(|n| n.child_index());
++        pos_a.cmp(&pos_b)
++    }
++
++    /// Whether `node_id` is strictly after `other_id` in pre-order within `stop`.
++    fn node_is_strictly_after(&self, node_id: NodeId, other_id: NodeId, stop: NodeId) -> bool {
++        if node_id == other_id {
++            return false;
++        }
++        let mut a = smallvec::SmallVec::new();
++        let mut b = smallvec::SmallVec::new();
++        self.ancestor_chain_to_stop(node_id, stop, &mut a)
++            && self.ancestor_chain_to_stop(other_id, stop, &mut b)
++            && self.cmp_chains_in_tree_order(&a, &b) == std::cmp::Ordering::Greater
++    }
++
++    /// Exact lookup scanning only registered sheets in `scope` via ancestor chains.
++    fn nearest_sheet_by_ancestor_chain(
++        &self,
++        node_id: NodeId,
++        scope: Option<NodeId>,
++        stop: NodeId,
++    ) -> Option<DocumentStyleSheet> {
++        let mut anc_node = smallvec::SmallVec::new();
++        if !self.ancestor_chain_to_stop(node_id, stop, &mut anc_node) {
++            return None;
++        }
++        let mut anc_cand = smallvec::SmallVec::new();
++        let mut best_anc = smallvec::SmallVec::new();
++        let mut best_id: Option<NodeId> = None;
++        for (&cand_id, (_, cand_scope)) in &self.nodes_to_stylesheet {
++            if cand_id == node_id || *cand_scope != scope {
++                continue;
++            }
++            if !self.ancestor_chain_to_stop(cand_id, stop, &mut anc_cand) {
++                continue;
++            }
++            if self.cmp_chains_in_tree_order(&anc_cand, &anc_node) != std::cmp::Ordering::Greater {
++                continue;
++            }
++            if best_id.is_none()
++                || self.cmp_chains_in_tree_order(&anc_cand, &best_anc)
++                    == std::cmp::Ordering::Less
++            {
++                best_id = Some(cand_id);
++                std::mem::swap(&mut best_anc, &mut anc_cand);
++            }
++        }
++        best_id.map(|id| self.nodes_to_stylesheet[&id].0.clone())
++    }
++
+     /// The sheet of the first node after `node_id`, in tree order, whose sheet
+     /// is registered in `scope` (`None` for the document's author styles, or a
+-    /// shadow root's scoped set). `stop` is the tree's root, and the walk never
+-    /// leaves it. Shadow roots are not children of their hosts, so the walk
+-    /// never enters one.
++    /// shadow root's scoped set), never leaving `stop` or entering a shadow root.
+     fn next_stylesheet_in_scope(
+         &self,
+         node_id: NodeId,
+         scope: Option<NodeId>,
+         stop: NodeId,
+     ) -> Option<DocumentStyleSheet> {
+-        let sheet_here = |id: NodeId| match self.nodes_to_stylesheet.get(&id) {
+-            Some((sheet, node_scope)) if *node_scope == scope => Some(sheet.clone()),
+-            _ => None,
+-        };
+-        let mut cur = self.nodes.get(node_id)?;
+-        loop {
+-            let next = match cur.children().first() {
+-                Some(child) => child,
+-                None => loop {
+-                    if cur.id() == stop {
+-                        return None;
+-                    }
+-                    if let Some(sibling) = cur.forward(1) {
+-                        break sibling.id();
+-                    }
+-                    cur = self.nodes.get(cur.parent_id()?)?;
+-                },
+-            };
+-            if let Some(sheet) = sheet_here(next) {
+-                return Some(sheet);
+-            }
+-            cur = self.nodes.get(next)?;
++        if self.nodes_to_stylesheet.is_empty() {
++            return None;
+         }
++        self.nearest_sheet_by_ancestor_chain(node_id, scope, stop)
+     }
+
+     /// The sheets registered in `scope` (`None` for the document's author
+@@ -3212,6 +3304,7 @@ impl BaseDocument {
+         if moved_sheets.is_empty() {
+             return;
+         }
++        self.doc_last_stylesheet = None;
+
+         let mut scopes: Vec<Option<NodeId>> = Vec::new();
+         for node_id in moved_sheets {
+diff --git a/src/mutator.rs b/src/mutator.rs
+index d9156ae..d859f10 100644
+--- a/src/mutator.rs
++++ b/src/mutator.rs
+@@ -2290,7 +2290,10 @@ impl<'doc> DocumentMutator<'doc> {
+         // Add/Update inline stylesheets (<style> elements)
+         // A first sheet is parsed now so its @import and @font-face loads start
+         // early; replacing an already registered one waits for resolve.
+-        for id in self.style_nodes.drain() {
++        // Sort by NodeId so initial-parse sheets register in document order.
++        let mut style_ids: Vec<NodeId> = self.style_nodes.drain().collect();
++        style_ids.sort_unstable();
++        for id in style_ids {
+             // HTML "update a style block": a disconnected <style> has no sheet. Connecting it
+             // queues it again (process_added_subtree), and removal drops its sheet.
+             let connected = self
+@@ -2974,6 +2977,9 @@ impl<'doc> DocumentMutator<'doc> {
+             .nodes_to_stylesheet
+             .remove(&node_id)
+             .and_then(|(_, scope)| scope);
++        if recorded_scope.is_none() && self.doc.doc_last_stylesheet == Some(node_id) {
++            self.doc.doc_last_stylesheet = None;
++        }
+         match recorded_scope {
+             Some(shadow_root_id) => {
+                 self.doc.remove_shadow_stylesheet(shadow_root_id, stylesheet);

@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 10 Dec 2026 17:00:10 +0000
+Subject: [PATCH] Fast-path tokenizer scanning, selector peeks, and common
+ parser expects
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/parser.rs                 | 88 ++++++++++++++++++++++++++++----
+ src/rules_and_declarations.rs | 34 +++++++------
+ src/tokenizer.rs              | 95 +++++++++++++++++++++++++++++++----
+ 3 files changed, 179 insertions(+), 38 deletions(-)
+
+diff --git a/src/parser.rs b/src/parser.rs
+index 1ee1781..9fe2599 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -404,19 +404,50 @@ impl<'i> Parser<'i> {
+     /// This ignores whitespace and comments.
+     #[inline]
+     pub fn expect_exhausted(&mut self) -> Result<(), BasicParseError> {
++        if self.at_start_of.is_none() {
++            match self.tokenizer.next_byte() {
++                None => return Ok(()),
++                Some(b) if self.stop_before.contains(Delimiters::from_byte(b)) => return Ok(()),
++                Some(b) if b > b' ' && b != b'/' => {
++                    return Err(BasicParseError::unexpected_token());
++                }
++                _ => {}
++            }
++        }
++        self.expect_exhausted_slow()
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn expect_exhausted_slow(&mut self) -> Result<(), BasicParseError> {
+         let start = self.state();
+-        let result = match self.next() {
+-            Err(BasicParseError {
+-                kind: BasicParseErrorKind::EndOfInput,
+-                ..
+-            }) => Ok(()),
+-            Err(e) => unreachable!("Unexpected error encountered: {:?}", e),
+-            Ok(_) => Err(BasicParseError::unexpected_token()),
++        self.skip_whitespace();
++        let result = if self.next_byte().is_none() {
++            Ok(())
++        } else {
++            Err(BasicParseError::unexpected_token())
+         };
+         self.reset(&start);
+         result
+     }
+
++
++    /// Returns the next byte before any `stop_before` delimiter if no block skip is pending.
++    #[inline]
++    pub fn peek_byte(&self) -> Option<u8> {
++        if self.at_start_of.is_some() {
++            return None;
++        }
++        self.next_byte()
++    }
++
++    /// Returns `true` when positioned directly at EOF or a `stop_before` delimiter with no
++    /// pending block skip (zero whitespace/comment skipping).
++    #[inline]
++    pub fn is_at_end_fast(&self) -> bool {
++        self.at_start_of.is_none() && self.next_byte().is_none()
++    }
++
+     /// Return the current position within the input.
+     ///
+     /// This can be used with the `Parser::slice` and `slice_from` methods.
+@@ -576,7 +607,10 @@ impl<'i> Parser<'i> {
+     /// This only returns a closing token when it is unmatched (and therefore an error).
+     #[allow(clippy::should_implement_trait)]
+     pub fn next(&mut self) -> Result<&Token<'i>, BasicParseError> {
+-        self.skip_whitespace();
++        if let Some(block_type) = self.at_start_of.take() {
++            consume_end_of_block(block_type, &mut self.tokenizer);
++        }
++        self.tokenizer.skip_whitespace();
+         self.next_including_whitespace_and_comments()
+     }
+
+@@ -598,7 +632,7 @@ impl<'i> Parser<'i> {
+         &mut self,
+     ) -> Result<&Token<'i>, BasicParseError> {
+         if let Some(block_type) = self.at_start_of.take() {
+-            consume_until_end_of_block(block_type, &mut self.tokenizer);
++            consume_end_of_block(block_type, &mut self.tokenizer);
+         }
+
+         let Some(byte) = self.tokenizer.next_byte() else {
+@@ -895,6 +929,13 @@ impl<'i> Parser<'i> {
+     /// Parse a `,` <comma-token>.
+     #[inline]
+     pub fn expect_comma(&mut self) -> Result<(), BasicParseError> {
++        if self.at_start_of.is_none()
++            && !self.stop_before.contains(Delimiter::Comma)
++            && self.tokenizer.next_byte() == Some(b',')
++        {
++            self.tokenizer.advance(1);
++            return Ok(());
++        }
+         expect! {self,
+             Token::Comma => Ok(()),
+         }
+@@ -913,6 +954,14 @@ impl<'i> Parser<'i> {
+     /// If the result is `Ok`, you can then call the `Parser::parse_nested_block` method.
+     #[inline]
+     pub fn expect_curly_bracket_block(&mut self) -> Result<(), BasicParseError> {
++        if self.at_start_of.is_none()
++            && !self.stop_before.contains(Delimiter::CurlyBracketBlock)
++            && self.tokenizer.next_byte() == Some(b'{')
++        {
++            self.tokenizer.advance(1);
++            self.at_start_of = Some(BlockType::CurlyBracket);
++            return Ok(());
++        }
+         expect! {self,
+             Token::CurlyBracketBlock => Ok(()),
+         }
+@@ -1074,14 +1123,31 @@ where
+     };
+     let result = parser.parse_entirely(parse);
+     if let Some(nested_block_type) = parser.at_start_of.take() {
+-        consume_until_end_of_block(nested_block_type, &mut parser.tokenizer);
++        consume_end_of_block(nested_block_type, &mut parser.tokenizer);
+     }
+-    consume_until_end_of_block(block_type, &mut parser.tokenizer);
++    consume_end_of_block(block_type, &mut parser.tokenizer);
+     parser.stop_before = old_stop_before;
+     parser.current_block_depth = parser.current_block_depth.wrapping_sub(1);
+     result
+ }
+
++#[inline]
++fn consume_end_of_block(block_type: BlockType, tokenizer: &mut Tokenizer) {
++    let expected = match block_type {
++        BlockType::Parenthesis => b')',
++        BlockType::SquareBracket => b']',
++        BlockType::CurlyBracket => b'}',
++    };
++    while matches!(tokenizer.next_byte(), Some(b' ' | b'\t')) {
++        tokenizer.advance(1);
++    }
++    if tokenizer.next_byte() == Some(expected) {
++        tokenizer.advance(1);
++        return;
++    }
++    consume_until_end_of_block(block_type, tokenizer);
++}
++
+ #[inline(never)]
+ #[cold]
+ fn consume_until_end_of_block(block_type: BlockType, tokenizer: &mut Tokenizer) {
+diff --git a/src/rules_and_declarations.rs b/src/rules_and_declarations.rs
+index f33eadb..070f71f 100644
+--- a/src/rules_and_declarations.rs
++++ b/src/rules_and_declarations.rs
+@@ -545,27 +545,29 @@ where
+ {
+     input.skip_whitespace();
+     let prelude = {
+-        let state = input.state();
+-        if looks_like_a_custom_property(input) {
+-            // If nested is true, consume the remnants of a bad declaration from input, with
+-            // nested set to true, and return nothing.
+-            // If nested is false, consume a block from input, and return nothing.
+-            let delimiters = if nested {
+-                Delimiter::Semicolon
+-            } else {
+-                Delimiter::CurlyBracketBlock
+-            };
+-            let _: Result<(), ParseError<()>> = input.parse_until_after(delimiters, |_| Ok(()));
+-            return Err(ParseError::from_basic_kind(
+-                BasicParseErrorKind::QualifiedRuleInvalid,
+-            ));
+-        }
+         let delimiters = if nested {
+             Delimiter::Semicolon | Delimiter::CurlyBracketBlock
+         } else {
+             Delimiter::CurlyBracketBlock
+         };
+-        input.reset(&state);
++        if matches!(input.next_byte(), Some(b'-' | b'\\')) {
++            let state = input.state();
++            if looks_like_a_custom_property(input) {
++                // If nested is true, consume the remnants of a bad declaration from input, with
++                // nested set to true, and return nothing.
++                // If nested is false, consume a block from input, and return nothing.
++                let delimiters = if nested {
++                    Delimiter::Semicolon
++                } else {
++                    Delimiter::CurlyBracketBlock
++                };
++                let _: Result<(), ParseError<()>> = input.parse_until_after(delimiters, |_| Ok(()));
++                return Err(ParseError::from_basic_kind(
++                    BasicParseErrorKind::QualifiedRuleInvalid,
++                ));
++            }
++            input.reset(&state);
++        }
+         input.parse_until_before(delimiters, |input| parser.parse_prelude(input))
+     };
+
+diff --git a/src/tokenizer.rs b/src/tokenizer.rs
+index a1bca2d..bb3dfe9 100644
+--- a/src/tokenizer.rs
++++ b/src/tokenizer.rs
+@@ -500,7 +500,23 @@ impl<'a> Tokenizer<'a> {
+         self.input.as_bytes()[self.position..].starts_with(needle)
+     }
+
++    #[inline]
+     pub fn skip_whitespace(&mut self) {
++        let bytes = self.input.as_bytes();
++        if let Some(&b) = bytes.get(self.position) {
++            if b == b' ' {
++                self.position += 1;
++                if let Some(&b2) = bytes.get(self.position) {
++                    if b2 > b' ' && b2 != b'/' {
++                        return;
++                    }
++                } else {
++                    return;
++                }
++            } else if b > b' ' && b != b'/' {
++                return;
++            }
++        }
+         while !self.is_eof() {
+             match_byte! { self.next_byte_unchecked(),
+                 b' ' | b'\t' => {
+@@ -557,6 +573,7 @@ impl<'a> Tokenizer<'a> {
+             }
+         }
+     }
++
+ }
+
+ /// A position from the start of the input, counted in UTF-8 bytes.
+@@ -952,22 +969,78 @@ fn consume_ident_like<'a>(tokenizer: &mut Tokenizer<'a>) -> Token<'a> {
+     }
+ }
+
+-fn consume_name<'a>(tokenizer: &mut Tokenizer<'a>) -> CowRcStr<'a> {
+-    // These are the overwhelmingly common bytes, that we can just skip over in a tight loop.
+-    static IS_SIMPLE_NAME_BYTE: [bool; 256] = {
+-        let mut table = [false; 256];
+-        let mut i = 0;
+-        while i < 256 {
+-            table[i as usize] = matches!(i as u8, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'\xC0'..=b'\xEF');
+-            i += 1;
+-        }
+-        table
+-    };
++// Overwhelmingly common identifier bytes that can be skipped over in a tight loop.
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline(always)]
++fn load_v128(arr: &[u8; 16]) -> core::arch::wasm32::v128 {
++    use core::arch::wasm32::u64x2;
++    let lo = u64::from_le_bytes([
++        arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7],
++    ]);
++    let hi = u64::from_le_bytes([
++        arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15],
++    ]);
++    u64x2(lo, hi)
++}
++
++static IS_SIMPLE_NAME_BYTE: [bool; 256] = {
++    let mut table = [false; 256];
++    let mut i = 0;
++    while i < 256 {
++        table[i] = matches!(
++            i as u8,
++            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'\xC0'..=b'\xEF'
++        );
++        i += 1;
++    }
++    table
++};
+
++fn consume_name<'a>(tokenizer: &mut Tokenizer<'a>) -> CowRcStr<'a> {
+     // start_pos is the end of the previous token, therefore at a code point boundary
+     let start_pos = tokenizer.position();
+     let mut value_bytes;
+     loop {
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        {
++            let bytes = tokenizer.input.as_bytes();
++            let mut pos = tokenizer.position;
++            let len = bytes.len();
++            // Short 4-byte scalar prefix avoids SIMD setup for short tokens like `a`, `div`, `flex`.
++            let prefix_end = (pos + 4).min(len);
++            while pos < prefix_end && IS_SIMPLE_NAME_BYTE[bytes[pos] as usize] {
++                pos += 1;
++            }
++            if pos == prefix_end && len - pos >= 16 {
++                use core::arch::wasm32::{
++                    i8x16_bitmask, i8x16_eq, u8x16_le, u8x16_splat, u8x16_sub, v128_or,
++                };
++                let lo_a = u8x16_splat(b'a');
++                let lo_0 = u8x16_splat(b'0');
++                let case_bit = u8x16_splat(0x20);
++                let lim_az = u8x16_splat(25);
++                let lim_09 = u8x16_splat(9);
++                let dash = u8x16_splat(b'-');
++                let under = u8x16_splat(b'_');
++                while pos + 16 <= len {
++                    let Ok(arr) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
++                        break;
++                    };
++                    let v = load_v128(arr);
++                    let is_alpha = u8x16_le(u8x16_sub(v128_or(v, case_bit), lo_a), lim_az);
++                    let is_digit = u8x16_le(u8x16_sub(v, lo_0), lim_09);
++                    let is_sym = v128_or(i8x16_eq(v, dash), i8x16_eq(v, under));
++                    let ok = v128_or(v128_or(is_alpha, is_digit), is_sym);
++                    let non_ok = !i8x16_bitmask(ok);
++                    if non_ok != 0 {
++                        pos += non_ok.trailing_zeros() as usize;
++                        break;
++                    }
++                    pos += 16;
++                }
++            }
++            tokenizer.position = pos;
++        }
+         tokenizer.advance_while(|b| IS_SIMPLE_NAME_BYTE[b as usize]);
+         if tokenizer.is_eof() {
+             return tokenizer.slice_from(start_pos).into();

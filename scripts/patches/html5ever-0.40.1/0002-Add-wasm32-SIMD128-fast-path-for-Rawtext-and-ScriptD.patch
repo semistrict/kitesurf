@@ -1,0 +1,290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 9 Dec 2026 11:06:26 +0000
+Subject: [PATCH] Add wasm32 SIMD128 fast path for Rawtext and ScriptData
+ tokenization
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/tokenizer/mod.rs    | 189 ++++++++++++++++++++++++++--------------
+ src/tree_builder/mod.rs |  15 +++-
+ 2 files changed, 137 insertions(+), 67 deletions(-)
+
+diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
+index fbd23ff..e6224b8 100644
+--- a/src/tokenizer/mod.rs
++++ b/src/tokenizer/mod.rs
+@@ -880,7 +880,8 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                         {
+                             let rest = &front_buffer.as_bytes()[cursor..];
+-                            let (run, n_newlines, is_ascii) = Self::scan_data_slice_len(rest);
++                            let (run, n_newlines, is_ascii) =
++                                Self::scan_text_slice_len::<true>(rest);
+                             if n_newlines > 0 {
+                                 self.current_line.set(self.current_line.get() + n_newlines);
+                             }
+@@ -1033,60 +1034,30 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             },
+
+             // https://html.spec.whatwg.org/#rawtext-state
+-            states::RawData(Rawtext) => loop {
+-                // Consume the next input character:
+-                let Some(set_result) =
+-                    self.pop_except_from(input, small_char_set!('\r' '\0' '<' '\n'))
+-                else {
+-                    return ProcessResult::Suspend;
+-                };
+-
+-                match set_result {
+-                    // ↪ U+003C LESS-THAN SIGN (<)
+-                    FromSet('<') => {
+-                        // Switch to the RAWTEXT less-than sign state.
+-                        go!(self: to State::RawLessThanSign(Rawtext));
+-                    },
+-                    // ↪ U+0000 NULL
+-                    FromSet('\0') => {
+-                        // This is an unexpected-null-character parse error.
+-                        // Emit a U+FFFD REPLACEMENT CHARACTER character token.
+-                        self.bad_char_error();
+-                        self.emit_char('\u{fffd}');
+-                    },
+-                    // ↪ Anything else
+-                    //     Emit the current input character as a character token.
+-                    FromSet(character) => self.emit_char(character),
+-                    NotFromSet(characters) => self.emit_chars(characters),
++            states::RawData(kind @ (Rawtext | ScriptData)) => {
++                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                {
++                    return self.step_rawdata_simd(input, kind);
+                 }
+-            },
+-
+-            // https://html.spec.whatwg.org/#script-data-state
+-            states::RawData(ScriptData) => loop {
+-                // Consume the next input character:
+-                let Some(set_result) =
+-                    self.pop_except_from(input, small_char_set!('\r' '\0' '<' '\n'))
+-                else {
+-                    return ProcessResult::Suspend;
+-                };
++                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++                loop {
++                    let Some(set_result) =
++                        self.pop_except_from(input, small_char_set!('\r' '\0' '<' '\n'))
++                    else {
++                        return ProcessResult::Suspend;
++                    };
+
+-                match set_result {
+-                    // ↪ U+003C LESS-THAN SIGN (<)
+-                    FromSet('<') => {
+-                        // Switch to the script data less-than sign state.
+-                        go!(self: to State::RawLessThanSign(ScriptData));
+-                    },
+-                    // ↪ U+0000 NULL
+-                    FromSet('\0') => {
+-                        // This is an unexpected-null-character parse error.
+-                        // Emit a U+FFFD REPLACEMENT CHARACTER character token.
+-                        self.bad_char_error();
+-                        self.emit_char('\u{fffd}');
+-                    },
+-                    // ↪ Anything else
+-                    //     Emit the current input character as a character token.
+-                    FromSet(character) => self.emit_char(character),
+-                    NotFromSet(characters) => self.emit_chars(characters),
++                    match set_result {
++                        FromSet('<') => {
++                            go!(self: to State::RawLessThanSign(kind));
++                        },
++                        FromSet('\0') => {
++                            self.bad_char_error();
++                            self.emit_char('\u{fffd}');
++                        },
++                        FromSet(character) => self.emit_char(character),
++                        NotFromSet(characters) => self.emit_chars(characters),
++                    }
+                 }
+             },
+
+@@ -3111,6 +3082,92 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         false
+     }
+
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[inline(never)]
++    fn step_rawdata_simd(
++        &self,
++        input: &BufferQueue,
++        kind: states::RawKind,
++    ) -> ProcessResult<Sink::Handle> {
++        let set = small_char_set!('\r' '\0' '<' '\n');
++        loop {
++            if self.opts.exact_errors || self.reconsume.get() || self.ignore_lf.get() {
++                let Some(set_result) = self.pop_except_from(input, set) else {
++                    return ProcessResult::Suspend;
++                };
++                match set_result {
++                    FromSet('<') => {
++                        self.state.set(states::RawLessThanSign(kind));
++                        return ProcessResult::Continue;
++                    },
++                    FromSet('\0') => {
++                        self.bad_char_error();
++                        self.emit_char('\u{fffd}');
++                    },
++                    FromSet(c) => self.emit_char(c),
++                    NotFromSet(chars) => self.emit_chars(chars),
++                }
++                continue;
++            }
++            let Some(mut front_buffer) = input.pop_front() else {
++                return ProcessResult::Suspend;
++            };
++            let mut cursor = 0usize;
++            while cursor < front_buffer.len() {
++                let b = front_buffer.as_bytes()[cursor];
++                if b == b'<' {
++                    front_buffer.pop_front((cursor + 1) as u32);
++                    if !front_buffer.is_empty() {
++                        input.push_front(front_buffer);
++                    }
++                    self.state.set(states::RawLessThanSign(kind));
++                    return ProcessResult::Continue;
++                }
++                if b == b'\0' {
++                    self.current_char.set('\0');
++                    self.bad_char_error();
++                    self.emit_char('\u{fffd}');
++                    cursor += 1;
++                    continue;
++                }
++                if b == b'\r' {
++                    if cursor > 0 {
++                        front_buffer.pop_front(cursor as u32);
++                    }
++                    input.push_front(front_buffer);
++                    let Some(set_result) = self.pop_except_from(input, set) else {
++                        return ProcessResult::Suspend;
++                    };
++                    match set_result {
++                        FromSet('<') => {
++                            self.state.set(states::RawLessThanSign(kind));
++                            return ProcessResult::Continue;
++                        },
++                        FromSet('\0') => {
++                            self.bad_char_error();
++                            self.emit_char('\u{fffd}');
++                        },
++                        FromSet(c) => self.emit_char(c),
++                        NotFromSet(chars) => self.emit_chars(chars),
++                    }
++                    break;
++                }
++                let rest = &front_buffer.as_bytes()[cursor..];
++                let (run, n_newlines, is_ascii) = Self::scan_text_slice_len::<false>(rest);
++                if n_newlines > 0 {
++                    self.current_line.set(self.current_line.get() + n_newlines);
++                }
++                let text_end = cursor + run;
++                self.sink.process_text_slice(
++                    &front_buffer[cursor..text_end],
++                    self.current_line.get(),
++                    is_ascii,
++                );
++                cursor = text_end;
++            }
++        }
++    }
++
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     #[inline(always)]
+     fn load16(chunk: &[u8; 16]) -> core::arch::wasm32::v128 {
+@@ -3130,15 +3187,16 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         target_arch = "aarch64",
+         all(target_arch = "wasm32", target_feature = "simd128")
+     ))]
+-    /// Scans `bytes` for the first `<`, `&`, `\r`, or `\0`, returning `(len, n_newlines, is_ascii)`.
++    /// Scans `bytes` for the first `<`, `\r`, `\0` (and `&` when `STOP_AMP`), returning
++    /// `(len, n_newlines, is_ascii)`.
+     #[inline]
+-    fn scan_data_slice_len(bytes: &[u8]) -> (usize, u64, bool) {
++    fn scan_text_slice_len<const STOP_AMP: bool>(bytes: &[u8]) -> (usize, u64, bool) {
+         let mut n_newlines = 0u64;
+         let (simd_ascii, mut i) = {
+             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+             {
+                 use core::arch::wasm32::{
+-                    i8x16_bitmask, i8x16_eq, i8x16_splat, u64x2, v128_any_true, v128_or,
++                    i8x16_bitmask, i8x16_eq, i8x16_splat, v128_any_true, v128_or,
+                 };
+                 let mut i = 0usize;
+                 let lt = i8x16_splat(b'<' as i8);
+@@ -3151,15 +3209,14 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                     let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
+                         break;
+                     };
+-                    let lo = u64::from_le_bytes([
+-                        arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7],
+-                    ]);
+-                    let hi = u64::from_le_bytes([
+-                        arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15],
+-                    ]);
+-                    let v = u64x2(lo, hi);
++                    let v = Self::load16(arr);
++                    let lt_or_amp = if STOP_AMP {
++                        v128_or(i8x16_eq(v, lt), i8x16_eq(v, amp))
++                    } else {
++                        i8x16_eq(v, lt)
++                    };
+                     let stop = v128_or(
+-                        v128_or(i8x16_eq(v, lt), i8x16_eq(v, amp)),
++                        lt_or_amp,
+                         v128_or(i8x16_eq(v, cr), i8x16_eq(v, zero)),
+                     );
+                     let stop_mask = i8x16_bitmask(stop);
+@@ -3191,7 +3248,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         let mut tail_or = 0u8;
+         while i < bytes.len() {
+             let b = bytes[i];
+-            if matches!(b, b'<' | b'&' | b'\r' | b'\0') {
++            if b == b'<' || b == b'\r' || b == b'\0' || (STOP_AMP && b == b'&') {
+                 break;
+             }
+             tail_or |= b;
+@@ -3308,7 +3365,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                 } else if matches!(b, b'<' | b'\r' | b'\0') {
+                     break;
+                 } else {
+-                    let (n, nl, _) = Self::scan_data_slice_len(&bytes[p..]);
++                    let (n, nl, _) = Self::scan_text_slice_len::<true>(&bytes[p..]);
+                     extra_nl += nl;
+                     out.push_slice(&front_buffer[p..p + n]);
+                     p += n;
+diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
+index 58db924..85eb4fd 100644
+--- a/src/tree_builder/mod.rs
++++ b/src/tree_builder/mod.rs
+@@ -653,8 +653,21 @@ where
+         if text.is_empty() {
+             return;
+         }
++        let mode = self.mode.get();
++        if mode == InsertionMode::Text
++            && self.open_foreign_count.get() == 0
++            && !self.foster_parenting.get()
++        {
++            let open = self.open_elems.borrow();
++            if let Some(top) = open.last() {
++                if *self.sink.elem_name(top).local_name() != local_name!("template") {
++                    self.sink.append_text_slice(top, text, known_ascii);
++                    return;
++                }
++            }
++        }
+         if matches!(
+-            self.mode.get(),
++            mode,
+             InsertionMode::InBody | InsertionMode::InCell | InsertionMode::InCaption
+         ) && self.append_text_fast(text, known_ascii)
+         {

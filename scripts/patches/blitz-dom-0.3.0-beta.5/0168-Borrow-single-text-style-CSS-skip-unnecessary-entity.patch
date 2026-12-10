@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 10 Dec 2026 17:01:27 +0000
+Subject: [PATCH] Borrow single-text <style> CSS, skip unnecessary entity
+ decode, and SIMD-gate thumb rewrites
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/css_compat.rs | 74 +++++++++++++++++++++++++++++++++++++++++++++--
+ src/document.rs   | 66 +++++++++++++++++++++++++++++++++++-------
+ 2 files changed, 127 insertions(+), 13 deletions(-)
+
+diff --git a/src/css_compat.rs b/src/css_compat.rs
+index 7bf22dc..1f316ec 100644
+--- a/src/css_compat.rs
++++ b/src/css_compat.rs
+@@ -22,11 +22,77 @@
+
+ const THUMB_PSEUDOS: [&str; 2] = ["::-webkit-slider-thumb", "::-moz-range-thumb"];
+
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline]
++fn matches_thumb_at_h(bytes: &[u8], h_pos: usize) -> bool {
++    (h_pos >= 18 && bytes[h_pos - 18..].starts_with(b"::-webkit-slider-thumb"))
++        || (h_pos >= 14 && bytes[h_pos - 14..].starts_with(b"::-moz-range-thumb"))
++}
++
++/// Fast single-pass scan for either legacy thumb pseudo-element (`::-webkit-slider-thumb` or
++/// `::-moz-range-thumb`), keyed on the rare `hu` bigram inside `-thumb`.
++#[inline]
++fn contains_thumb_pseudo(css: &str) -> bool {
++    let bytes = css.as_bytes();
++    if bytes.len() < 18 {
++        return false;
++    }
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, i8x16_splat, u64x2};
++        let h = i8x16_splat(b'h' as i8);
++        let u = i8x16_splat(b'u' as i8);
++        let mut prev_h = false;
++        let mut offset = 0usize;
++        for chunk in bytes.chunks_exact(16) {
++            let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
++                break;
++            };
++            let lo = u64::from_le_bytes([
++                arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7],
++            ]);
++            let hi = u64::from_le_bytes([
++                arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15],
++            ]);
++            let v = u64x2(lo, hi);
++            let h_mask = i8x16_bitmask(i8x16_eq(v, h));
++            let u_mask = i8x16_bitmask(i8x16_eq(v, u));
++            let mut pairs = h_mask & (u_mask >> 1);
++            if pairs != 0 || (prev_h && (u_mask & 1) != 0) {
++                if prev_h && (u_mask & 1) != 0 && matches_thumb_at_h(bytes, offset - 1) {
++                    return true;
++                }
++                while pairs != 0 {
++                    let pos = pairs.trailing_zeros() as usize;
++                    if matches_thumb_at_h(bytes, offset + pos) {
++                        return true;
++                    }
++                    pairs &= pairs - 1;
++                }
++            }
++            prev_h = (h_mask & (1 << 15)) != 0;
++            offset += 16;
++        }
++        let mut i = if prev_h { offset - 1 } else { offset };
++        while i + 1 < bytes.len() {
++            if bytes[i] == b'h' && bytes[i + 1] == b'u' && matches_thumb_at_h(bytes, i) {
++                return true;
++            }
++            i += 1;
++        }
++        false
++    }
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    {
++        THUMB_PSEUDOS.iter().any(|p| css.contains(p))
++    }
++}
++
+ /// Returns `None` when the sheet needs no rewrite (fast path: one
+-/// substring scan), otherwise the original CSS with synthesized
++/// scan), otherwise the original CSS with synthesized
+ /// `accent-color` rules appended.
+ pub fn rewrite_legacy_widget_pseudo_rules(css: &str) -> Option<String> {
+-    if !THUMB_PSEUDOS.iter().any(|p| css.contains(p)) {
++    if !contains_thumb_pseudo(css) {
+         return None;
+     }
+
+@@ -53,7 +119,9 @@ pub fn rewrite_legacy_widget_pseudo_rules(css: &str) -> Option<String> {
+                     break;
+                 };
+                 let body = &css[body_start..body_start + rel_end];
+-                process_rule(selector, body, &mut extra);
++                if contains_thumb_pseudo(selector) {
++                    process_rule(selector, body, &mut extra);
++                }
+                 i = body_start + rel_end + 1;
+                 seg_start = i;
+             }
+diff --git a/src/document.rs b/src/document.rs
+index 4950867..6e2811d 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -225,20 +225,46 @@ pub struct AuthorFontRegistration {
+ #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+ pub(crate) struct AuthorSheetCssKey {
+     len: usize,
+-    hash: u128,
++    hash: u64,
+ }
+
+ fn author_sheet_css_key(css: &str) -> AuthorSheetCssKey {
+     use std::hash::{DefaultHasher, Hasher};
+-    let half = |seed: u8| {
+-        let mut hasher = DefaultHasher::new();
+-        hasher.write_u8(seed);
+-        hasher.write(css.as_bytes());
+-        u128::from(hasher.finish())
+-    };
++    let mut hasher = DefaultHasher::new();
++    hasher.write(css.as_bytes());
+     AuthorSheetCssKey {
+         len: css.len(),
+-        hash: half(0) << 64 | half(1),
++        hash: hasher.finish(),
++    }
++}
++
++#[inline]
++fn contains_byte_fast(bytes: &[u8], needle: u8) -> bool {
++    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    {
++        use core::arch::wasm32::{i8x16_eq, i8x16_splat, u64x2, v128_any_true};
++        let target = i8x16_splat(needle as i8);
++        let chunks = bytes.chunks_exact(16);
++        let rem = chunks.remainder();
++        for chunk in chunks {
++            let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
++                break;
++            };
++            let lo = u64::from_le_bytes([
++                arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7],
++            ]);
++            let hi = u64::from_le_bytes([
++                arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15],
++            ]);
++            if v128_any_true(i8x16_eq(u64x2(lo, hi), target)) {
++                return true;
++            }
++        }
++        rem.contains(&needle)
++    }
++    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++    {
++        bytes.contains(&needle)
+     }
+ }
+
+@@ -2740,7 +2766,20 @@ impl BaseDocument {
+         let media_attr = self.nodes[target_id]
+             .attr(local_name!("media"))
+             .map(|s| s.to_string());
+-        let css = self.nodes[target_id].text_content();
++        let css: std::borrow::Cow<'_, str> = {
++            let node = &self.nodes[target_id];
++            let single_text = node
++                .children_list()
++                .filter(|list| list.len() == 1)
++                .and_then(|list| list.last_slot())
++                .and_then(|slot| self.nodes.get_slot(slot))
++                .and_then(|child| child.text_data())
++                .map(|t| t.content.as_str());
++            match single_text {
++                Some(s) => std::borrow::Cow::Borrowed(s),
++                None => std::borrow::Cow::Owned(node.text_content()),
++            }
++        };
+         let css_key = author_sheet_css_key(&css);
+         let lookup = find_author_sheet_cache_entry(
+             &self.author_sheet_cache,
+@@ -2768,12 +2807,19 @@ impl BaseDocument {
+             ))
+         });
+         let (cache_key, sheet) = if let Some(cached) = cached {
++            drop(css);
+             cached
+         } else {
+-            let decoded = html_escape::decode_html_entities(&css);
++            let decoded: std::borrow::Cow<'_, str> = if contains_byte_fast(css.as_bytes(), b'&') {
++                html_escape::decode_html_entities(&css)
++            } else {
++                std::borrow::Cow::Borrowed(&css)
++            };
+             let sheet =
+                 self.make_stylesheet_with_media(&decoded, Origin::Author, media_attr.as_deref());
+             let css_key = lookup.map(|(css_key, _, _)| *css_key).unwrap_or(css_key);
++            drop(decoded);
++            drop(css);
+             let media_key = media_attr.as_deref().map(Arc::<str>::from);
+             let entry = self.author_sheet_cache.entry(css_key).or_default();
+             if let Some(media) = &media_key {

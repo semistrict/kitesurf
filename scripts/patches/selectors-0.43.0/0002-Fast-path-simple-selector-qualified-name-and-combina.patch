@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 9 Dec 2026 11:06:52 +0000
+Subject: [PATCH] Fast-path simple selector, qualified name, and combinator
+ peeks
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ parser.rs | 55 +++++++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/parser.rs b/parser.rs
+index 0d50106..aa6d381 100644
+--- a/parser.rs
++++ b/parser.rs
+@@ -2848,6 +2848,9 @@ where
+ }
+
+ fn try_parse_combinator(input: &mut CssParser) -> Result<Combinator, ()> {
++    if input.is_at_end_fast() {
++        return Err(());
++    }
+     let mut any_whitespace = false;
+     loop {
+         let before_this_token = input.state();
+@@ -2935,10 +2938,16 @@ where
+                 },
+             }
+             match local_name {
+-                Some(name) => sink.push(Component::LocalName(LocalName {
+-                    lower_name: to_ascii_lowercase(&name).as_ref().into(),
+-                    name: name.as_ref().into(),
+-                })),
++                Some(name) => {
++                    let (lower_name, name) = match to_ascii_lowercase(&name) {
++                        Cow::Borrowed(s) => {
++                            let atom = Impl::LocalName::from(s);
++                            (atom.clone(), atom)
++                        },
++                        Cow::Owned(lower) => (lower.as_str().into(), name.as_ref().into()),
++                    };
++                    sink.push(Component::LocalName(LocalName { lower_name, name }));
++                },
+                 None => sink.push(Component::ExplicitUniversalType),
+             }
+             Ok(true)
+@@ -3003,10 +3012,39 @@ where
+             Err(e) => Err(e.into()),
+         };
+
++    if !in_attr_selector {
++        if let Some(b) = input.peek_byte() {
++            if matches!(
++                b,
++                b'.' | b'#'
++                    | b':'
++                    | b'['
++                    | b'&'
++                    | b'>'
++                    | b'+'
++                    | b'~'
++                    | b' '
++                    | b'\t'
++                    | b'\n'
++                    | b'\r'
++                    | b'\x0C'
++            ) {
++                return Ok(None);
++            }
++        }
++    }
++
+     let start = input.state();
+     match input.next_including_whitespace() {
+         Ok(Token::Ident(value)) => {
+             let value = value.clone();
++            if !matches!(input.peek_byte(), Some(b'|' | b'/')) {
++                return if in_attr_selector {
++                    Ok(Some((QNamePrefix::ImplicitNoNamespace, Some(value))))
++                } else {
++                    default_namespace(Some(value))
++                };
++            }
+             let after_ident = input.state();
+             match input.next_including_whitespace() {
+                 Ok(&Token::Delim('|')) => {
+@@ -3028,6 +3066,9 @@ where
+             }
+         },
+         Ok(Token::Delim('*')) => {
++            if !in_attr_selector && !matches!(input.peek_byte(), Some(b'|' | b'/')) {
++                return default_namespace(None);
++            }
+             let after_star = input.state();
+             match input.next_including_whitespace() {
+                 Ok(&Token::Delim('|')) => {
+@@ -3601,6 +3642,12 @@ where
+     P: Parser<'i, Impl = Impl>,
+     Impl: SelectorImpl,
+ {
++    if !matches!(
++        input.peek_byte(),
++        Some(b'.' | b':' | b'[' | b'#' | b'&' | b'/')
++    ) {
++        return Ok(None);
++    }
+     let start = input.state();
+     let token = match input.next_including_whitespace() {
+         Ok(t) => t,

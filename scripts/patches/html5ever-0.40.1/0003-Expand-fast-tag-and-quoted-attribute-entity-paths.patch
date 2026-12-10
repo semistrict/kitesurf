@@ -1,0 +1,494 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 10 Dec 2026 11:22:12 +0000
+Subject: [PATCH] Expand fast-tag and quoted-attribute entity paths
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/tokenizer/mod.rs | 403 +++++++++++++++++++++++++++++++------------
+ 1 file changed, 290 insertions(+), 113 deletions(-)
+
+diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
+index e6224b8..e6782b7 100644
+--- a/src/tokenizer/mod.rs
++++ b/src/tokenizer/mod.rs
+@@ -865,6 +865,18 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                             break 'chunk self.pop_except_from(input, set);
+                         }
+
++                        if first_byte == b'\r' && cursor + 1 < front_buffer.len() {
++                            cursor += if front_buffer.as_bytes()[cursor + 1] == b'\n' {
++                                2
++                            } else {
++                                1
++                            };
++                            self.current_line.set(self.current_line.get() + 1);
++                            self.sink
++                                .process_text_slice("\n", self.current_line.get(), true);
++                            continue;
++                        }
++
+                         if matches!(first_byte, b'\r' | b'\0') {
+                             self.commit_last_start(&front_buffer, &mut last_start);
+                             if cursor > 0 {
+@@ -1843,73 +1855,17 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             },
+
+             // https://html.spec.whatwg.org/#attribute-value-(double-quoted)-state
+-            states::AttributeValue(DoubleQuoted) => loop {
+-                // Consume the next input character:
+-                let Some(set_result) =
+-                    self.pop_except_from(input, small_char_set!('\r' '"' '&' '\0' '\n'))
+-                else {
+-                    return ProcessResult::Suspend;
+-                };
+-
+-                match set_result {
+-                    // ↪ U+0022 QUOTATION MARK (")
+-                    FromSet('"') => {
+-                        // Switch to the after attribute value (quoted) state.
+-                        go!(self: to State::AfterAttributeValueQuoted)
+-                    },
+-                    // ↪ U+0026 AMPERSAND (&)
+-                    FromSet('&') => {
+-                        // Set the return state to the attribute value (double-quoted) state.
+-                        // Switch to the character reference state.
+-                        go!(self: consume_char_ref)
+-                    },
+-                    // ↪ U+0000 NULL
+-                    FromSet('\0') => {
+-                        // This is an unexpected-null-character parse error.
+-                        // Append a U+FFFD REPLACEMENT CHARACTER character to the current attribute's value.
+-                        self.bad_char_error();
+-                        go!(self: push_value '\u{fffd}')
+-                    },
+-                    // ↪ Anything else
+-                    //     Append the current input character to the current attribute's value.
+-                    FromSet(character) => go!(self: push_value character),
+-                    NotFromSet(ref characters) => go!(self: append_value characters),
+-                }
++            states::AttributeValue(DoubleQuoted) => {
++                return self.step_quoted_attr(input, b'"', small_char_set!('\r' '"' '&' '\0' '\n'));
+             },
+
+             // https://html.spec.whatwg.org/#attribute-value-(single-quoted)-state
+-            states::AttributeValue(SingleQuoted) => loop {
+-                // Consume the next input character:
+-                let Some(set_result) =
+-                    self.pop_except_from(input, small_char_set!('\r' '\'' '&' '\0' '\n'))
+-                else {
+-                    return ProcessResult::Suspend;
+-                };
+-
+-                match set_result {
+-                    // ↪ U+0027 APOSTROPHE (')
+-                    FromSet('\'') => {
+-                        // Switch to the after attribute value (quoted) state.
+-                        go!(self: to State::AfterAttributeValueQuoted)
+-                    },
+-                    // ↪ U+0026 AMPERSAND (&)
+-                    FromSet('&') => {
+-                        // Set the return state to the attribute value (single-quoted) state.
+-                        // Switch to the character reference state.
+-                        go!(self: consume_char_ref)
+-                    },
+-                    // ↪ U+0000 NULL
+-                    FromSet('\0') => {
+-                        // This is an unexpected-null-character parse error.
+-                        // Append a U+FFFD REPLACEMENT CHARACTER character to the current attribute's value.
+-                        self.bad_char_error();
+-                        go!(self: push_value '\u{fffd}')
+-                    },
+-                    // ↪ Anything else
+-                    //     Append the current input character to the current attribute's value.
+-                    FromSet(character) => go!(self: push_value character),
+-                    NotFromSet(ref characters) => go!(self: append_value characters),
+-                }
++            states::AttributeValue(SingleQuoted) => {
++                return self.step_quoted_attr(
++                    input,
++                    b'\'',
++                    small_char_set!('\r' '\'' '&' '\0' '\n'),
++                );
+             },
+
+             // https://html.spec.whatwg.org/#attribute-value-(unquoted)-state
+@@ -2765,23 +2721,72 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+
+             // https://html.spec.whatwg.org/#cdata-section-state
+             states::CdataSection => loop {
+-                // Consume the next input character:
+-                match get_char!(self, input) {
+-                    // ↪ U+005D RIGHT SQUARE BRACKET (])
+-                    ']' => {
+-                        // Switch to the CDATA section bracket state.
+-                        go!(self: to State::CdataSectionBracket)
+-                    },
+-                    // FIXME: This is not in the specification.
+-                    '\0' => {
+-                        self.emit_temp_buf();
+-                        self.emit_char('\0');
+-                    },
+-                    // ↪ Anything else
+-                    character => {
+-                        // Emit the current input character as a character token.
+-                        go!(self: push_temp character)
+-                    },
++                if self.opts.exact_errors || self.reconsume.get() || self.ignore_lf.get() {
++                    match get_char!(self, input) {
++                        ']' => go!(self: to State::CdataSectionBracket),
++                        '\0' => {
++                            self.emit_temp_buf();
++                            self.emit_char('\0');
++                        },
++                        character => go!(self: push_temp character),
++                    }
++                    continue;
++                }
++                let Some(mut front_buffer) = input.pop_front() else {
++                    return ProcessResult::Suspend;
++                };
++                let bytes = front_buffer.as_bytes();
++                let mut pos = 0usize;
++                let mut extra_lines = 0u64;
++                while pos < bytes.len() {
++                    let b = bytes[pos];
++                    if b == b']' || b == b'\r' || b == b'\0' {
++                        break;
++                    }
++                    if b == b'\n' {
++                        extra_lines += 1;
++                    }
++                    pos += 1;
++                }
++                if pos > 0 {
++                    self.temp_buf.borrow_mut().push_slice(&front_buffer[..pos]);
++                    if extra_lines > 0 {
++                        self.current_line.set(self.current_line.get() + extra_lines);
++                    }
++                }
++                if pos >= bytes.len() {
++                    continue;
++                }
++                let b = bytes[pos];
++                if b == b']' {
++                    front_buffer.pop_front((pos + 1) as u32);
++                    if !front_buffer.is_empty() {
++                        input.push_front(front_buffer);
++                    }
++                    self.state.set(states::CdataSectionBracket);
++                    return ProcessResult::Continue;
++                }
++                if b == b'\0' {
++                    front_buffer.pop_front((pos + 1) as u32);
++                    if !front_buffer.is_empty() {
++                        input.push_front(front_buffer);
++                    }
++                    self.emit_temp_buf();
++                    self.emit_char('\0');
++                    continue;
++                }
++                // `b == b'\r'`
++                self.current_line.set(self.current_line.get() + 1);
++                self.temp_buf.borrow_mut().push_char('\n');
++                if pos + 1 < bytes.len() {
++                    let skip = if bytes[pos + 1] == b'\n' { 2 } else { 1 };
++                    front_buffer.pop_front((pos + skip) as u32);
++                    if !front_buffer.is_empty() {
++                        input.push_front(front_buffer);
++                    }
++                } else {
++                    self.ignore_lf.set(true);
++                    self.current_char.set('\n');
+                 }
+             },
+
+@@ -3131,25 +3136,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                     continue;
+                 }
+                 if b == b'\r' {
+-                    if cursor > 0 {
+-                        front_buffer.pop_front(cursor as u32);
+-                    }
+-                    input.push_front(front_buffer);
+-                    let Some(set_result) = self.pop_except_from(input, set) else {
+-                        return ProcessResult::Suspend;
+-                    };
+-                    match set_result {
+-                        FromSet('<') => {
+-                            self.state.set(states::RawLessThanSign(kind));
+-                            return ProcessResult::Continue;
+-                        },
+-                        FromSet('\0') => {
+-                            self.bad_char_error();
+-                            self.emit_char('\u{fffd}');
+-                        },
+-                        FromSet(c) => self.emit_char(c),
+-                        NotFromSet(chars) => self.emit_chars(chars),
++                    if cursor + 1 < front_buffer.len() {
++                        cursor += if front_buffer.as_bytes()[cursor + 1] == b'\n' {
++                            2
++                        } else {
++                            1
++                        };
++                        self.current_line.set(self.current_line.get() + 1);
++                        self.sink
++                            .process_text_slice("\n", self.current_line.get(), true);
++                        continue;
+                     }
++                    self.current_line.set(self.current_line.get() + 1);
++                    self.ignore_lf.set(true);
++                    self.current_char.set('\n');
++                    self.sink
++                        .process_text_slice("\n", self.current_line.get(), true);
+                     break;
+                 }
+                 let rest = &front_buffer.as_bytes()[cursor..];
+@@ -3378,12 +3380,6 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         front_buffer.pop_front(p as u32);
+     }
+
+-    #[cfg(any(
+-        target_arch = "x86",
+-        target_arch = "x86_64",
+-        target_arch = "aarch64",
+-        all(target_arch = "wasm32", target_feature = "simd128")
+-    ))]
+     /// Decodes a complete `;`-terminated named or numeric character reference starting with `&`
+     /// at `bytes[0]`. Returns `Some((c1, c2, consumed))`, or `None` on any ambiguity, error
+     /// codepoint, or chunk boundary so callers fall back to `CharRefTokenizer` verbatim.
+@@ -3686,6 +3682,173 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         }
+     }
+
++    /// Returns the number of ASCII bytes starting at `bytes[0] == b'&'` that are guaranteed to be
++    /// literal attribute characters with zero parse errors under HTML5 §13.2.5.72-73:
++    /// - `&` followed by any non-alphanumeric, non-`#` byte (e.g. `& `, `&&`, `&"`), or
++    /// - `&[A-Za-z0-9]+=` (URL query parameters, where `=` suppresses legacy named-entity matching).
++    /// Returns `None` at buffer end so chunk boundaries fall back to `CharRefTokenizer`.
++    #[inline]
++    fn literal_attr_amp_skip(bytes: &[u8]) -> Option<usize> {
++        if bytes.len() < 2 || bytes[0] != b'&' {
++            return None;
++        }
++        let b1 = bytes[1];
++        if !b1.is_ascii_alphanumeric() && b1 != b'#' {
++            return Some(1);
++        }
++        if b1.is_ascii_alphanumeric() {
++            let mut j = 2;
++            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
++                j += 1;
++            }
++            if j < bytes.len() && bytes[j] == b'=' {
++                return Some(j + 1);
++            }
++        }
++        None
++    }
++
++    fn step_quoted_attr(
++        &self,
++        input: &BufferQueue,
++        quote: u8,
++        set: SmallCharSet,
++    ) -> ProcessResult<Sink::Handle> {
++        let quote_char = quote as char;
++        'outer: loop {
++            if self.opts.exact_errors || self.reconsume.get() || self.ignore_lf.get() {
++                let Some(set_result) = self.pop_except_from(input, set) else {
++                    return ProcessResult::Suspend;
++                };
++                match set_result {
++                    FromSet(c) if c == quote_char => {
++                        self.state.set(states::AfterAttributeValueQuoted);
++                        return ProcessResult::Continue;
++                    },
++                    FromSet('&') => {
++                        self.start_consuming_character_reference();
++                        return ProcessResult::Continue;
++                    },
++                    FromSet('\0') => {
++                        self.bad_char_error();
++                        self.current_attr_value.borrow_mut().push_char('\u{fffd}');
++                    },
++                    FromSet(c) => self.current_attr_value.borrow_mut().push_char(c),
++                    NotFromSet(chars) => self.current_attr_value.borrow_mut().push_tendril(&chars),
++                }
++                continue;
++            }
++
++            let Some(mut front_buffer) = input.pop_front() else {
++                return ProcessResult::Suspend;
++            };
++            let len = front_buffer.len();
++            let mut pos = 0usize;
++            let mut seg = 0usize;
++            let mut extra_lines = 0u64;
++
++            let flush_seg = |front: &str, seg: usize, end: usize| {
++                if end > seg {
++                    self.current_attr_value
++                        .borrow_mut()
++                        .push_slice(&front[seg..end]);
++                }
++            };
++
++            while pos < len {
++                let bytes = front_buffer.as_bytes();
++                let (run, n_lines, _) = Self::scan_quoted_slice_len::<false>(&bytes[pos..], quote);
++                pos += run;
++                extra_lines += n_lines;
++                if pos >= len {
++                    break;
++                }
++                let b = bytes[pos];
++                if b == quote {
++                    flush_seg(&front_buffer, seg, pos);
++                    if extra_lines > 0 {
++                        self.current_line.set(self.current_line.get() + extra_lines);
++                    }
++                    front_buffer.pop_front((pos + 1) as u32);
++                    if !front_buffer.is_empty() {
++                        input.push_front(front_buffer);
++                    }
++                    self.state.set(states::AfterAttributeValueQuoted);
++                    return ProcessResult::Continue;
++                }
++                if b == b'&' {
++                    if let Some((c1, c2, consumed)) = Self::decode_fast_semi_entity(&bytes[pos..]) {
++                        let mut attr_val = self.current_attr_value.borrow_mut();
++                        if pos > seg {
++                            attr_val.push_slice(&front_buffer[seg..pos]);
++                        }
++                        attr_val.push_char(c1);
++                        if let Some(c2) = c2 {
++                            attr_val.push_char(c2);
++                        }
++                        pos += consumed;
++                        seg = pos;
++                        continue;
++                    }
++                    if let Some(skip) = Self::literal_attr_amp_skip(&bytes[pos..]) {
++                        pos += skip;
++                        continue;
++                    }
++                    flush_seg(&front_buffer, seg, pos);
++                    if extra_lines > 0 {
++                        self.current_line.set(self.current_line.get() + extra_lines);
++                    }
++                    front_buffer.pop_front((pos + 1) as u32);
++                    if !front_buffer.is_empty() {
++                        input.push_front(front_buffer);
++                    }
++                    self.current_char.set('&');
++                    self.start_consuming_character_reference();
++                    return ProcessResult::Continue;
++                }
++                if b == b'\0' {
++                    if extra_lines > 0 {
++                        self.current_line.set(self.current_line.get() + extra_lines);
++                        extra_lines = 0;
++                    }
++                    self.current_char.set('\0');
++                    self.bad_char_error();
++                    let mut attr_val = self.current_attr_value.borrow_mut();
++                    if pos > seg {
++                        attr_val.push_slice(&front_buffer[seg..pos]);
++                    }
++                    attr_val.push_char('\u{fffd}');
++                    pos += 1;
++                    seg = pos;
++                    continue;
++                }
++                // `b == b'\r'`
++                if pos + 1 < len {
++                    let mut attr_val = self.current_attr_value.borrow_mut();
++                    if pos > seg {
++                        attr_val.push_slice(&front_buffer[seg..pos]);
++                    }
++                    attr_val.push_char('\n');
++                    extra_lines += 1;
++                    pos += if bytes[pos + 1] == b'\n' { 2 } else { 1 };
++                    seg = pos;
++                    continue;
++                }
++                flush_seg(&front_buffer, seg, pos);
++                self.current_line
++                    .set(self.current_line.get() + extra_lines + 1);
++                self.ignore_lf.set(true);
++                self.current_char.set('\n');
++                self.current_attr_value.borrow_mut().push_char('\n');
++                continue 'outer;
++            }
++            flush_seg(&front_buffer, seg, len);
++            if extra_lines > 0 {
++                self.current_line.set(self.current_line.get() + extra_lines);
++            }
++        }
++    }
++
+     #[cfg(any(
+         target_arch = "x86",
+         target_arch = "x86_64",
+@@ -3699,19 +3862,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         let mut p = vs;
+         let mut seg = vs;
+         while p < ve {
+-            if bytes[p] == b'&' {
++            match bytes[p..ve].iter().position(|&b| b == b'&') {
++                Some(off) => p += off,
++                None => break,
++            }
++            if let Some((c1, c2, consumed)) = Self::decode_fast_semi_entity(&bytes[p..ve]) {
+                 if p > seg {
+                     out.push_slice(&front_buffer[seg..p]);
+                 }
+-                let (c1, c2, consumed) = Self::decode_fast_semi_entity(&bytes[p..ve])?;
+                 out.push_char(c1);
+                 if let Some(c2) = c2 {
+                     out.push_char(c2);
+                 }
+                 p += consumed;
+                 seg = p;
+-            } else {
++            } else if p + 1 == ve {
++                // Trailing `&` immediately before the closing quote is literal.
+                 p += 1;
++            } else if let Some(skip) = Self::literal_attr_amp_skip(&bytes[p..ve]) {
++                p += skip;
++            } else {
++                return None;
+             }
+         }
+         if ve > seg {
+@@ -3883,7 +4054,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             return None;
+         }
+
+-        const MAX_FAST_ATTRS: usize = 16;
++        const MAX_FAST_ATTRS: usize = 96;
+         // 0 = stop, 1 = lowercase/digit/`-`/`_`/`:`, 2 = uppercase ASCII letter.
+         const ATTR_CHAR: [u8; 256] = {
+             let mut t = TAG_CHAR;
+@@ -4014,10 +4185,16 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                         if matches!(bytes[i], b'\r' | b'\0') {
+                             return None;
+                         }
+-                        // `bytes[i] == b'&'`: allow valid `;`-terminated entities without bailing out.
+-                        let (_, _, consumed) = Self::decode_fast_semi_entity(&bytes[i..])?;
+-                        val_has_entity = true;
+-                        i += consumed;
++                        // `bytes[i] == b'&'`: allow valid `;`-terminated entities and verified
++                        // literal `&` (non-entity or `&key=`) without bailing out of the tag.
++                        if let Some((_, _, consumed)) = Self::decode_fast_semi_entity(&bytes[i..]) {
++                            val_has_entity = true;
++                            i += consumed;
++                        } else if let Some(skip) = Self::literal_attr_amp_skip(&bytes[i..]) {
++                            i += skip;
++                        } else {
++                            return None;
++                        }
+                     }
+                     let ve = i;
+                     i += 1; // closing quote

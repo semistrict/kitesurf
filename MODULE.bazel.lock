@@ -279,9 +279,9 @@
     "//bazel/rust:crates.bzl%cargo_workspaces": {
       "general": {
         "bzlTransitiveDigest": "Azt4Ub+gfepkRli3W2Ekw9F1bhXQ2J4Sc24M58PeNEs=",
-        "usagesDigest": "YVU4P6ZnI6QhPIedWtGBZGYqWhoU5N/ibChi122mxCc=",
+        "usagesDigest": "LJOfTUTcwPMmM9ECOLuFVM3UbIFwWPwJTs+XcaTe7oc=",
         "recordedInputs": [
-          "FILE:@@//Cargo.toml 11ab28a7849b44a0f0ef68253f0d32a01bc9a843aca33c8db5afe451e75b05e5"
+          "FILE:@@//Cargo.toml d3c71fb3285500dff7709ad9d424bae71cb2fb1f5e22a4be526030f06d05fe73"
         ],
         "generatedRepoSpecs": {
           "patched_vello_cpu-0.4.0": {
@@ -500,6 +500,15 @@
               "patches_marker": "@@//scripts:patches/README.md"
             }
           },
+          "patched_cssparser-0.38.0": {
+            "repoRuleId": "@@//bazel/rust:crates.bzl%_patched_crate",
+            "attributes": {
+              "crate": "cssparser",
+              "version": "0.38.0",
+              "sha256": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
+              "patches_marker": "@@//scripts:patches/README.md"
+            }
+          },
           "cargo_ws_memprof": {
             "repoRuleId": "@@//bazel/rust:crates.bzl%_standalone_workspace",
             "attributes": {
@@ -538,7 +547,8 @@
                 "usvg-0.50.0": "@@+cargo_workspaces+patched_usvg-0.50.0//:BUILD.bazel",
                 "ratatui-image-8.1.1": "@@+cargo_workspaces+patched_ratatui-image-8.1.1//:BUILD.bazel",
                 "jpeg-encoder-0.7.0": "@@+cargo_workspaces+patched_jpeg-encoder-0.7.0//:BUILD.bazel",
-                "html5ever-0.40.1": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel"
+                "html5ever-0.40.1": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel",
+                "cssparser-0.38.0": "@@+cargo_workspaces+patched_cssparser-0.38.0//:BUILD.bazel"
               }
             }
           },
@@ -574,7 +584,8 @@
                 "usvg": "usvg-0.50.0",
                 "ratatui-image": "ratatui-image-8.1.1",
                 "jpeg-encoder": "jpeg-encoder-0.7.0",
-                "html5ever": "html5ever-0.40.1"
+                "html5ever": "html5ever-0.40.1",
+                "cssparser": "cssparser-0.38.0"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.4.0//:BUILD.bazel",
@@ -600,7 +611,8 @@
                 "usvg": "@@+cargo_workspaces+patched_usvg-0.50.0//:BUILD.bazel",
                 "ratatui-image": "@@+cargo_workspaces+patched_ratatui-image-8.1.1//:BUILD.bazel",
                 "jpeg-encoder": "@@+cargo_workspaces+patched_jpeg-encoder-0.7.0//:BUILD.bazel",
-                "html5ever": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel"
+                "html5ever": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel",
+                "cssparser": "@@+cargo_workspaces+patched_cssparser-0.38.0//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -615,6 +627,7 @@
                 "boa_gc-0.22.0": "af82119558ab1002d1978c8459b53a3ebb506177d29a3aca37c07c1777b1d966",
                 "boa_interner-0.22.0": "317c631e791f5cb7d0017e43c0a758b0eaffd40c34c4c360e2a6be7752b78cd1",
                 "boa_parser-0.22.0": "641e81b3c8cbb7a2140547fb3ea534e9edf210b4e8c920b5fa864a919e11fbcf",
+                "cssparser-0.38.0": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
                 "html5ever-0.40.1": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
                 "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
                 "parley-0.13.0": "f00d9e3b12cd601fbd38535b7a8dbc1f761bcc842c4be4803f7ac2d89bb78e01",
@@ -663,7 +676,8 @@
                 "usvg": "usvg-0.50.0",
                 "ratatui-image": "ratatui-image-8.1.1",
                 "jpeg-encoder": "jpeg-encoder-0.7.0",
-                "html5ever": "html5ever-0.40.1"
+                "html5ever": "html5ever-0.40.1",
+                "cssparser": "cssparser-0.38.0"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.4.0//:BUILD.bazel",
@@ -689,7 +703,8 @@
                 "usvg": "@@+cargo_workspaces+patched_usvg-0.50.0//:BUILD.bazel",
                 "ratatui-image": "@@+cargo_workspaces+patched_ratatui-image-8.1.1//:BUILD.bazel",
                 "jpeg-encoder": "@@+cargo_workspaces+patched_jpeg-encoder-0.7.0//:BUILD.bazel",
-                "html5ever": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel"
+                "html5ever": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel",
+                "cssparser": "@@+cargo_workspaces+patched_cssparser-0.38.0//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -704,6 +719,7 @@
                 "boa_gc-0.22.0": "af82119558ab1002d1978c8459b53a3ebb506177d29a3aca37c07c1777b1d966",
                 "boa_interner-0.22.0": "317c631e791f5cb7d0017e43c0a758b0eaffd40c34c4c360e2a6be7752b78cd1",
                 "boa_parser-0.22.0": "641e81b3c8cbb7a2140547fb3ea534e9edf210b4e8c920b5fa864a919e11fbcf",
+                "cssparser-0.38.0": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
                 "html5ever-0.40.1": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
                 "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
                 "parley-0.13.0": "f00d9e3b12cd601fbd38535b7a8dbc1f761bcc842c4be4803f7ac2d89bb78e01",
@@ -752,7 +768,8 @@
                 "usvg": "usvg-0.50.0",
                 "ratatui-image": "ratatui-image-8.1.1",
                 "jpeg-encoder": "jpeg-encoder-0.7.0",
-                "html5ever": "html5ever-0.40.1"
+                "html5ever": "html5ever-0.40.1",
+                "cssparser": "cssparser-0.38.0"
               },
               "patched": {
                 "vello_cpu": "@@+cargo_workspaces+patched_vello_cpu-0.4.0//:BUILD.bazel",
@@ -778,7 +795,8 @@
                 "usvg": "@@+cargo_workspaces+patched_usvg-0.50.0//:BUILD.bazel",
                 "ratatui-image": "@@+cargo_workspaces+patched_ratatui-image-8.1.1//:BUILD.bazel",
                 "jpeg-encoder": "@@+cargo_workspaces+patched_jpeg-encoder-0.7.0//:BUILD.bazel",
-                "html5ever": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel"
+                "html5ever": "@@+cargo_workspaces+patched_html5ever-0.40.1//:BUILD.bazel",
+                "cssparser": "@@+cargo_workspaces+patched_cssparser-0.38.0//:BUILD.bazel"
               },
               "patches_marker": "@@//scripts:patches/README.md",
               "sha256": {
@@ -793,6 +811,7 @@
                 "boa_gc-0.22.0": "af82119558ab1002d1978c8459b53a3ebb506177d29a3aca37c07c1777b1d966",
                 "boa_interner-0.22.0": "317c631e791f5cb7d0017e43c0a758b0eaffd40c34c4c360e2a6be7752b78cd1",
                 "boa_parser-0.22.0": "641e81b3c8cbb7a2140547fb3ea534e9edf210b4e8c920b5fa864a919e11fbcf",
+                "cssparser-0.38.0": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
                 "html5ever-0.40.1": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
                 "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
                 "parley-0.13.0": "f00d9e3b12cd601fbd38535b7a8dbc1f761bcc842c4be4803f7ac2d89bb78e01",
@@ -1146,15 +1165,15 @@
           "REPO_MAPPING:rules_rust+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 99f61872ebdf6401c89a69c6e6cc641c6ee09b6e8f343b563d8f98548e0484d1",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 935175533b7d27b4749124db370e9835128c83701d8bfc533e19a2c2d859106d",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json fff84748e88619135d49e909e9cc851d536e4e18859fb4797d10052809cfc41d",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 76366a402fa42205dfcd7ada345a6c6d44ce75beadf690d916e0ceb5f6bf0fba",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 23ebfcf396eee2518639d4ef0699ace6e8cf0e429b033f13fdb9e7da1eda252d",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json fff84748e88619135d49e909e9cc851d536e4e18859fb4797d10052809cfc41d",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock a25c772129df03f280411fab2eea06880ed76dc27a5a6af09c6b4e484768e6ed",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml e72ddfb349c478684f63d2f3e481d3d21d532a082fb34c921242d3dd0a704f21",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json fff84748e88619135d49e909e9cc851d536e4e18859fb4797d10052809cfc41d",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock df783e80255d26652defdf1c5a09685e2d528bc635e6d029e7e4d1d711a93ff9",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 552b5973955c3c51cc700da91e0d696d81fd018af9d08adad3f6cb51809955ff",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json e490675f2095187ea4121a6a4129f6a707cfeef5e9d7b8a334ddf636b9b89894",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock e8ebbc81c406e509d52cd70d5a2600b06f9c3e810df74303a351916adc855aa2",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 0426ea0a21734622119bebc99f73e9c45b007f89519a8a920f1c513e4c02f8e4",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json e490675f2095187ea4121a6a4129f6a707cfeef5e9d7b8a334ddf636b9b89894",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock 7c9990ae31eafe90045b8f8344778ff66c06f3e3bb10f0d125cc698fa9442b24",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 01dbad2f213a760d857558f7b9f84df25ba2b27d872657fce0c20b47d694a4de",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json e490675f2095187ea4121a6a4129f6a707cfeef5e9d7b8a334ddf636b9b89894",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -1724,7 +1743,9 @@
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0164-Map-the-new-word-break-manual-keyword-to-normal.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0165-Pass-encoded-raster-bytes-directly-to-usvg-and-share.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0166-Compact-DOM-layout-storage-deduplicate-strings-and-e.patch",
-                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0167-Fast-path-initial-parse-append-ElementData-new-O-1-d.patch"
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0167-Fast-path-initial-parse-append-ElementData-new-O-1-d.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0168-Borrow-single-text-style-CSS-skip-unnecessary-entity.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0169-Avoid-O-S-N-DOM-walk-in-next_stylesheet_in_scope.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "40ce1064a044fdc69404f214798b8d2dd0285c467c0308cd908552e44147297c",
@@ -2347,6 +2368,12 @@
           "crates__cssparser-0.38.0": {
             "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
             "attributes": {
+              "patch_args": [
+                "-p1"
+              ],
+              "patches": [
+                "@@//scripts:patches/cssparser-0.38.0/0001-Fast-path-tokenizer-scanning-selector-peeks-and-comm.patch"
+              ],
               "remote_patch_strip": 1,
               "sha256": "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59",
               "type": "tar.gz",
@@ -3248,7 +3275,9 @@
                 "-p1"
               ],
               "patches": [
-                "@@//scripts:patches/html5ever-0.40.1/0001-Add-wasm32-SIMD128-data-state-scan-and-fast-path-tag.patch"
+                "@@//scripts:patches/html5ever-0.40.1/0001-Add-wasm32-SIMD128-data-state-scan-and-fast-path-tag.patch",
+                "@@//scripts:patches/html5ever-0.40.1/0002-Add-wasm32-SIMD128-fast-path-for-Rawtext-and-ScriptD.patch",
+                "@@//scripts:patches/html5ever-0.40.1/0003-Expand-fast-tag-and-quoted-attribute-entity-paths.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
@@ -4974,7 +5003,8 @@
                 "-p1"
               ],
               "patches": [
-                "@@//scripts:patches/selectors-0.43.0/0001-Strict-selector-lists-reject-trailing-input-after-a-.patch"
+                "@@//scripts:patches/selectors-0.43.0/0001-Strict-selector-lists-reject-trailing-input-after-a-.patch",
+                "@@//scripts:patches/selectors-0.43.0/0002-Fast-path-simple-selector-qualified-name-and-combina.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
@@ -5292,7 +5322,8 @@
                 "-p1"
               ],
               "patches": [
-                "@@//scripts:patches/string_cache-0.11.0/0001-Add-Atom-hash_str-and-precomputed_hash_str-without-d.patch"
+                "@@//scripts:patches/string_cache-0.11.0/0001-Add-Atom-hash_str-and-precomputed_hash_str-without-d.patch",
+                "@@//scripts:patches/string_cache-0.11.0/0002-Use-single-threaded-dynamic-bucket-table-and-word-si.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
