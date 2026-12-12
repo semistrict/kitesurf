@@ -6388,6 +6388,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         return queryDomRecordBvsFrame(state, queryArgs);
       case "bvsCursorRegions":
         return queryDomBvsCursorRegions();
+      case "bvsAccessibilityTree":
+        return queryDomBvsAccessibilityTree(queryArgs);
       case "getFontUrlData":
         return queryDomGetFontUrlData(queryArgs);
       case "getComputedStyle":
@@ -7027,6 +7029,28 @@ function queryDomBvsCursorRegions(): QueryDomResult<"bvsCursorRegions"> {
   prepareCachedPaint(paint, isFreshPaint);
   try {
     return { frame: paint.bvsCursorRegions(state.scrollX, state.scrollY) };
+  } catch (e) {
+    return { error: errorMessage(e) };
+  }
+}
+
+function queryDomBvsAccessibilityTree(
+  queryArgs: Record<string, unknown>,
+): QueryDomResult<"bvsAccessibilityTree"> {
+  const { paint, fresh: isFreshPaint } = takePaintPrep();
+  if (!paint) return { frame: new Uint8Array(0) };
+  prepareCachedPaint(paint, isFreshPaint);
+  const treeSeq =
+    typeof queryArgs.treeSeq === "number" ? Math.max(1, Math.floor(queryArgs.treeSeq)) : 1;
+  try {
+    return {
+      frame: paint.bvsAccessibilityTree(
+        treeSeq >>> 0,
+        Math.floor(treeSeq / 0x1_0000_0000) >>> 0,
+        state.scrollX,
+        state.scrollY,
+      ),
+    };
   } catch (e) {
     return { error: errorMessage(e) };
   }

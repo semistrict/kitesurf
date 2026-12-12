@@ -17,9 +17,11 @@ use wasm_bindgen::prelude::*;
 use crate::layout::geometry::{bounding_rect_for_node, composed_transform_for_node, doc_position};
 use crate::layout::scroll::{overflow_clips, root_scroll_excess};
 use crate::paint::bvs_codec::{
-    encode_cursor_regions, encode_define_display_list, encode_scene_frame, BvsBlendMode,
-    BvsCursorRegion, BvsLayerQuad, BvsRect, BvsScrollInput, BvsScrollNode, BvsWriter,
-    IDENTITY_MATRIX,
+    encode_accessibility_tree, encode_cursor_regions, encode_define_display_list,
+    encode_scene_frame, BvsAxNode, BvsBlendMode, BvsCursorRegion, BvsLayerQuad, BvsRect,
+    BvsScrollInput, BvsScrollNode, BvsWriter, AX_FLAG_CHECKED, AX_FLAG_DISABLED,
+    AX_FLAG_EXPANDED, AX_FLAG_FOCUSABLE, AX_FLAG_HAS_EXPANDED, AX_FLAG_MODAL, AX_FLAG_MULTILINE,
+    AX_FLAG_PRESSED, AX_FLAG_READONLY, AX_FLAG_REQUIRED, AX_FLAG_SELECTED, IDENTITY_MATRIX,
 };
 use crate::paint::bvs_scene::BvsScene;
 use crate::{DomHandle, LayoutMode};
@@ -272,9 +274,14 @@ impl DomHandle {
         }
 
         let scale = viewport.scale_f64();
+        let root_layout = doc.root_element().final_layout();
+        let root_client_w =
+            (root_layout.size.width - root_layout.border.left - root_layout.border.right).max(0.0);
+        let root_client_h =
+            (root_layout.size.height - root_layout.border.top - root_layout.border.bottom).max(0.0);
         let (excess_w, excess_h) = root_scroll_excess(&doc, scale);
-        let content_w = (w as f32 + excess_w.max(0.0)).max(w as f32);
-        let content_h = (h as f32 + excess_h.max(0.0)).max(h as f32);
+        let content_w = (root_client_w + excess_w.max(0.0)).max(w as f32);
+        let content_h = (root_client_h + excess_h.max(0.0)).max(h as f32);
 
         let max_sx = (content_w - w as f32).max(0.0);
         let max_sy = (content_h - h as f32).max(0.0);
@@ -476,9 +483,13 @@ impl DomHandle {
 
     /// Encode interactive cursor regions (links, buttons, text inputs) as a
     /// BVS v1 `CursorRegions` message so the client updates the cursor at 0 RTT.
+    ///
+    /// Region coordinates are in **viewport space at `(scroll_x, scroll_y)`** (matching
+    /// Chromium's `getBoundingClientRect()` output and the BVS client's `hitTestLocalCursor`).
     #[wasm_bindgen(js_name = "bvsCursorRegions")]
     pub fn bvs_cursor_regions(&self, scroll_x: f32, scroll_y: f32) -> Vec<u8> {
         use ::style::properties::generated::longhands::position::computed_value::T as Position;
+        use ::style::properties::generated::longhands::visibility::computed_value::T as Visibility;
         use ::style::values::computed::ui::CursorKind as CssCursor;
         if self.layout_mode.get() == LayoutMode::Off {
             return Vec::new();
@@ -487,7 +498,16 @@ impl DomHandle {
         let Ok(doc) = self.doc.try_borrow() else {
             return Vec::new();
         };
-        let mut regions = Vec::new();
+        let (vw_u32, vh_u32) = doc.viewport().window_size;
+        let vw = vw_u32.max(1) as f32;
+        let vh = vh_u32.max(1) as f32;
+        let min_x = -100.0_f32;
+        let min_y = -400.0_f32;
+        let max_x = vw + 100.0_f32;
+        let max_y = vh + 400.0_f32;
+
+        let mut flow_regions = Vec::new();
+        let mut fixed_regions = Vec::new();
         for (_id, node) in doc.tree().iter() {
             let Some(el) = node.element_data() else {
                 continue;
@@ -495,12 +515,50 @@ impl DomHandle {
             let Some(styles) = node.primary_styles() else {
                 continue;
             };
+            if styles.get_inherited_box().visibility != Visibility::Visible {
+                continue;
+            }
             let tag: &str = &el.name.local;
-            let is_editable = matches!(tag, "input" | "textarea")
+            if matches!(
+                tag,
+                "script" | "style" | "noscript" | "template" | "head" | "meta" | "link" | "title"
+            ) {
+                continue;
+            }
+            let input_type = if tag == "input" {
+                el.attrs
+                    .iter()
+                    .find(|a| &*a.name.local == "type")
+                    .map(|a| a.value.to_ascii_lowercase())
+                    .unwrap_or_else(|| "text".to_string())
+            } else {
+                String::new()
+            };
+            let is_non_text_input = tag == "input"
+                && matches!(
+                    input_type.as_str(),
+                    "button"
+                        | "submit"
+                        | "reset"
+                        | "checkbox"
+                        | "radio"
+                        | "range"
+                        | "color"
+                        | "file"
+                        | "image"
+                        | "hidden"
+                );
+            let is_editable = tag == "textarea"
+                || (tag == "input" && !is_non_text_input)
                 || el
                     .attrs
                     .iter()
-                    .any(|a| &*a.name.local == "contenteditable");
+                    .any(|a| &*a.name.local == "contenteditable" && a.value != "false");
+            let role = el
+                .attrs
+                .iter()
+                .find(|a| &*a.name.local == "role")
+                .map(|a| a.value.to_ascii_lowercase());
             let cursor = match styles.get_inherited_ui().cursor.keyword {
                 CssCursor::Pointer => 1u8,
                 CssCursor::Text => 2u8,
@@ -527,9 +585,14 @@ impl DomHandle {
                 CssCursor::Auto => {
                     if is_editable {
                         2u8
-                    } else if tag == "a" && el.attrs.iter().any(|a| &*a.name.local == "href") {
-                        1u8
-                    } else if matches!(tag, "button" | "select") {
+                    } else if (tag == "a" && el.attrs.iter().any(|a| &*a.name.local == "href"))
+                        || matches!(tag, "button" | "select" | "summary" | "label")
+                        || (is_non_text_input && input_type != "hidden")
+                        || matches!(
+                            role.as_deref(),
+                            Some("button" | "link" | "tab" | "menuitem" | "checkbox" | "radio" | "switch")
+                        )
+                    {
                         1u8
                     } else {
                         continue;
@@ -540,25 +603,452 @@ impl DomHandle {
             let fixed = *styles.get_box().get_position() == Position::Fixed;
             drop(styles);
             let rect = bounding_rect_for_node(&doc, node);
-            if rect.width <= 0.0 || rect.height <= 0.0 {
+            if rect.width < 1.0 || rect.height < 1.0 {
+                continue;
+            }
+            let left = rect.x as f32 - if fixed { 0.0 } else { scroll_x };
+            let top = rect.y as f32 - if fixed { 0.0 } else { scroll_y };
+            let right = left + rect.width as f32;
+            let bottom = top + rect.height as f32;
+            if right < min_x || left > max_x || bottom < min_y || top > max_y {
                 continue;
             }
             let flags = u8::from(fixed) | (u8::from(is_editable) << 2);
-            regions.push(BvsCursorRegion {
-                rect: BvsRect::new(
-                    rect.x as f32 + if fixed { 0.0 } else { scroll_x },
-                    rect.y as f32 + if fixed { 0.0 } else { scroll_y },
-                    (rect.x + rect.width) as f32 + if fixed { 0.0 } else { scroll_x },
-                    (rect.y + rect.height) as f32 + if fixed { 0.0 } else { scroll_y },
-                ),
+            let region = BvsCursorRegion {
+                rect: BvsRect::new(left, top, right, bottom),
                 cursor,
                 flags,
-            });
-            if regions.len() >= 1024 {
+            };
+            if fixed {
+                fixed_regions.push(region);
+            } else {
+                flow_regions.push(region);
+            }
+            if flow_regions.len() + fixed_regions.len() >= 1024 {
                 break;
             }
         }
-        encode_cursor_regions(scroll_x, scroll_y, &regions)
+        flow_regions.extend(fixed_regions);
+        encode_cursor_regions(scroll_x, scroll_y, &flow_regions)
+    }
+
+    /// Encode the current document's accessibility tree directly as a BVS v1
+    /// `AccessibilityTree` (0x0a) message with viewport-relative bounding rects.
+    #[wasm_bindgen(js_name = "bvsAccessibilityTree")]
+    pub fn bvs_accessibility_tree(
+        &self,
+        tree_seq_lo: u32,
+        tree_seq_hi: u32,
+        scroll_x: f32,
+        scroll_y: f32,
+    ) -> Vec<u8> {
+        use ::style::properties::generated::longhands::position::computed_value::T as Position;
+        use ::style::properties::generated::longhands::visibility::computed_value::T as Visibility;
+        use blitz_dom::NodeData;
+        const MAX_AX_NODES: usize = 2048;
+
+        if self.layout_mode.get() == LayoutMode::Off {
+            return Vec::new();
+        }
+        self.ensure_layout();
+        let Ok(doc) = self.doc.try_borrow() else {
+            return Vec::new();
+        };
+
+        let tree_seq = (u64::from(tree_seq_hi) << 32) | u64::from(tree_seq_lo);
+
+        fn collapse_ws(input: &str) -> String {
+            let mut out = String::new();
+            let mut in_ws = false;
+            for ch in input.chars() {
+                if ch.is_whitespace() {
+                    if !out.is_empty() {
+                        in_ws = true;
+                    }
+                } else {
+                    if in_ws {
+                        out.push(' ');
+                        in_ws = false;
+                    }
+                    out.push(ch);
+                }
+            }
+            out
+        }
+
+        fn attr_val<'a>(el: &'a blitz_dom::node::ElementData, name: &str) -> Option<&'a str> {
+            el.attrs
+                .iter()
+                .find(|a| &*a.name.local == name)
+                .map(|a| a.value.as_str())
+        }
+
+        fn subtree_text(doc: &HtmlDocument, id: NodeId, out: &mut String, budget: usize) {
+            if out.len() >= budget {
+                return;
+            }
+            let Some(node) = doc.get_node(id) else {
+                return;
+            };
+            match &node.data {
+                NodeData::Text(t) => {
+                    if !out.is_empty() && !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                    out.push_str(&t.content);
+                }
+                NodeData::Element(el) => {
+                    let tag: &str = &el.name.local;
+                    if matches!(
+                        tag,
+                        "script" | "style" | "noscript" | "template" | "head" | "meta" | "link"
+                    ) {
+                        return;
+                    }
+                    if attr_val(el, "aria-hidden") == Some("true") {
+                        return;
+                    }
+                    if let Some(alt) = attr_val(el, "alt").filter(|s| !s.trim().is_empty()) {
+                        if !out.is_empty() && !out.ends_with(' ') {
+                            out.push(' ');
+                        }
+                        out.push_str(alt);
+                        return;
+                    }
+                    for child in node.children() {
+                        subtree_text(doc, child, out, budget);
+                        if out.len() >= budget {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Extract <title> text for RootWebArea accessible name.
+        let mut page_title = String::new();
+        for (id, node) in doc.tree().iter() {
+            if node
+                .element_data()
+                .is_some_and(|el| &*el.name.local == "title")
+            {
+                let mut raw = String::new();
+                subtree_text(&doc, id, &mut raw, 256);
+                page_title = collapse_ws(&raw);
+                break;
+            }
+        }
+
+        let mut nodes = Vec::with_capacity(128);
+        nodes.push(BvsAxNode {
+            node_id: 1,
+            parent_id: 0,
+            backend_dom_node_id: 0,
+            role: "RootWebArea".to_string(),
+            name: page_title,
+            description: String::new(),
+            value: String::new(),
+            bounds: None,
+            flags: 0,
+            heading_level: 0,
+            live: 0,
+            href: String::new(),
+        });
+
+        let mut next_ax_id: u32 = 2;
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk(
+            handle: &DomHandle,
+            doc: &HtmlDocument,
+            id: NodeId,
+            parent_ax_id: u32,
+            scroll_x: f32,
+            scroll_y: f32,
+            nodes: &mut Vec<BvsAxNode>,
+            next_ax_id: &mut u32,
+        ) {
+            if nodes.len() >= MAX_AX_NODES {
+                return;
+            }
+            let Some(node) = doc.get_node(id) else {
+                return;
+            };
+            match &node.data {
+                NodeData::Text(t) => {
+                    let text = collapse_ws(&t.content);
+                    if text.is_empty() {
+                        return;
+                    }
+                    let rect = bounding_rect_for_node(doc, node);
+                    let bounds = (rect.width > 0.0 && rect.height > 0.0).then(|| {
+                        let l = rect.x as f32 - scroll_x;
+                        let top = rect.y as f32 - scroll_y;
+                        BvsRect::new(l, top, l + rect.width as f32, top + rect.height as f32)
+                    });
+                    let ax_id = *next_ax_id;
+                    *next_ax_id += 1;
+                    nodes.push(BvsAxNode {
+                        node_id: ax_id,
+                        parent_id: parent_ax_id,
+                        backend_dom_node_id: 0,
+                        role: "StaticText".to_string(),
+                        name: text,
+                        description: String::new(),
+                        value: String::new(),
+                        bounds,
+                        flags: 0,
+                        heading_level: 0,
+                        live: 0,
+                        href: String::new(),
+                    });
+                }
+                NodeData::Element(el) => {
+                    let tag: &str = &el.name.local;
+                    if matches!(
+                        tag,
+                        "script" | "style" | "noscript" | "template" | "head" | "meta" | "link" | "title"
+                    ) {
+                        return;
+                    }
+                    if attr_val(el, "aria-hidden") == Some("true")
+                        || attr_val(el, "hidden").is_some()
+                    {
+                        return;
+                    }
+                    let mut fixed = false;
+                    if let Some(styles) = node.primary_styles() {
+                        if styles.get_inherited_box().visibility != Visibility::Visible {
+                            return;
+                        }
+                        fixed = *styles.get_box().get_position() == Position::Fixed;
+                    }
+                    let rect = bounding_rect_for_node(doc, node);
+                    if rect.width < 0.0 {
+                        // display: none
+                        return;
+                    }
+
+                    let explicit_role = attr_val(el, "role")
+                        .map(|r| r.trim().to_ascii_lowercase())
+                        .filter(|r| !r.is_empty());
+                    if matches!(explicit_role.as_deref(), Some("presentation" | "none")) {
+                        for child in node.children() {
+                            walk(handle, doc, child, parent_ax_id, scroll_x, scroll_y, nodes, next_ax_id);
+                        }
+                        return;
+                    }
+
+                    let input_type = if tag == "input" {
+                        attr_val(el, "type")
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_else(|| "text".to_string())
+                    } else {
+                        String::new()
+                    };
+                    if tag == "input" && input_type == "hidden" {
+                        return;
+                    }
+
+                    let mut heading_level: u8 = 0;
+                    let mut role: Option<&str> = explicit_role.as_deref();
+                    if role.is_none() {
+                        role = match tag {
+                            "h1" => {
+                                heading_level = 1;
+                                Some("heading")
+                            }
+                            "h2" => {
+                                heading_level = 2;
+                                Some("heading")
+                            }
+                            "h3" => {
+                                heading_level = 3;
+                                Some("heading")
+                            }
+                            "h4" => {
+                                heading_level = 4;
+                                Some("heading")
+                            }
+                            "h5" => {
+                                heading_level = 5;
+                                Some("heading")
+                            }
+                            "h6" => {
+                                heading_level = 6;
+                                Some("heading")
+                            }
+                            "a" if attr_val(el, "href").is_some() => Some("link"),
+                            "button" | "summary" => Some("button"),
+                            "textarea" => Some("textbox"),
+                            "select" => Some("combobox"),
+                            "input" => match input_type.as_str() {
+                                "button" | "submit" | "reset" | "image" => Some("button"),
+                                "checkbox" => Some("checkbox"),
+                                "radio" => Some("radio"),
+                                "search" => Some("searchbox"),
+                                "range" => Some("slider"),
+                                _ => Some("textbox"),
+                            },
+                            "nav" => Some("navigation"),
+                            "main" => Some("main"),
+                            "header" => Some("banner"),
+                            "footer" => Some("contentinfo"),
+                            "article" => Some("article"),
+                            "form" => Some("form"),
+                            "ul" | "ol" => Some("list"),
+                            "li" => Some("listitem"),
+                            "p" => Some("paragraph"),
+                            "img" => Some("img"),
+                            "dialog" => Some("dialog"),
+                            _ => None,
+                        };
+                    } else if role == Some("heading") {
+                        heading_level = attr_val(el, "aria-level")
+                            .and_then(|v| v.parse::<u8>().ok())
+                            .unwrap_or(2);
+                    }
+
+                    let Some(role_str) = role else {
+                        // Collapse generic wrappers cleanly by re-parenting children.
+                        for child in node.children() {
+                            walk(handle, doc, child, parent_ax_id, scroll_x, scroll_y, nodes, next_ax_id);
+                        }
+                        return;
+                    };
+
+                    let mut flags: u16 = 0;
+                    if matches!(
+                        role_str,
+                        "link" | "button" | "textbox" | "searchbox" | "checkbox" | "radio" | "combobox" | "slider"
+                    ) || attr_val(el, "tabindex").is_some_and(|v| v != "-1")
+                    {
+                        flags |= AX_FLAG_FOCUSABLE;
+                    }
+                    if attr_val(el, "disabled").is_some() || attr_val(el, "aria-disabled") == Some("true") {
+                        flags |= AX_FLAG_DISABLED;
+                    }
+                    if attr_val(el, "checked").is_some() || attr_val(el, "aria-checked") == Some("true") {
+                        flags |= AX_FLAG_CHECKED;
+                    }
+                    if let Some(exp) = attr_val(el, "aria-expanded") {
+                        flags |= AX_FLAG_HAS_EXPANDED;
+                        if exp == "true" {
+                            flags |= AX_FLAG_EXPANDED;
+                        }
+                    }
+                    if attr_val(el, "aria-selected") == Some("true") {
+                        flags |= AX_FLAG_SELECTED;
+                    }
+                    if attr_val(el, "required").is_some() || attr_val(el, "aria-required") == Some("true") {
+                        flags |= AX_FLAG_REQUIRED;
+                    }
+                    if attr_val(el, "readonly").is_some() || attr_val(el, "aria-readonly") == Some("true") {
+                        flags |= AX_FLAG_READONLY;
+                    }
+                    if tag == "textarea" {
+                        flags |= AX_FLAG_MULTILINE;
+                    }
+                    if attr_val(el, "aria-pressed") == Some("true") {
+                        flags |= AX_FLAG_PRESSED;
+                    }
+                    if attr_val(el, "aria-modal") == Some("true") {
+                        flags |= AX_FLAG_MODAL;
+                    }
+
+                    let live = match attr_val(el, "aria-live") {
+                        Some("polite") => 1u8,
+                        Some("assertive") => 2u8,
+                        _ => 0u8,
+                    };
+
+                    let is_self_named = matches!(
+                        role_str,
+                        "link"
+                            | "button"
+                            | "heading"
+                            | "img"
+                            | "checkbox"
+                            | "radio"
+                            | "textbox"
+                            | "searchbox"
+                            | "combobox"
+                            | "slider"
+                    );
+
+                    let mut name = attr_val(el, "aria-label")
+                        .or_else(|| attr_val(el, "alt"))
+                        .or_else(|| attr_val(el, "placeholder"))
+                        .or_else(|| attr_val(el, "title"))
+                        .map(collapse_ws)
+                        .unwrap_or_default();
+                    if name.is_empty() && is_self_named {
+                        if matches!(tag, "input")
+                            && matches!(input_type.as_str(), "button" | "submit" | "reset")
+                        {
+                            name = attr_val(el, "value").map(collapse_ws).unwrap_or_default();
+                        } else if !matches!(tag, "input" | "textarea" | "img") {
+                            let mut raw = String::new();
+                            subtree_text(doc, id, &mut raw, 512);
+                            name = collapse_ws(&raw);
+                        }
+                    }
+                    let href = if role_str == "link" {
+                        attr_val(el, "href").unwrap_or("").to_string()
+                    } else {
+                        String::new()
+                    };
+                    let value = if matches!(role_str, "textbox" | "searchbox" | "combobox" | "slider") {
+                        attr_val(el, "value").unwrap_or("").to_string()
+                    } else {
+                        String::new()
+                    };
+                    let description = attr_val(el, "aria-description")
+                        .map(collapse_ws)
+                        .unwrap_or_default();
+
+                    let bounds = (rect.width > 0.0 && rect.height > 0.0).then(|| {
+                        let l = rect.x as f32 - if fixed { 0.0 } else { scroll_x };
+                        let top = rect.y as f32 - if fixed { 0.0 } else { scroll_y };
+                        BvsRect::new(l, top, l + rect.width as f32, top + rect.height as f32)
+                    });
+
+                    let ax_id = *next_ax_id;
+                    *next_ax_id += 1;
+                    let backend_dom_node_id = handle.external_node_id(id);
+                    nodes.push(BvsAxNode {
+                        node_id: ax_id,
+                        parent_id: parent_ax_id,
+                        backend_dom_node_id,
+                        role: role_str.to_string(),
+                        name,
+                        description,
+                        value,
+                        bounds,
+                        flags,
+                        heading_level,
+                        live,
+                        href,
+                    });
+
+                    if !is_self_named {
+                        for child in node.children() {
+                            walk(handle, doc, child, ax_id, scroll_x, scroll_y, nodes, next_ax_id);
+                        }
+                    }
+                }
+                _ => {
+                    for child in node.children() {
+                        walk(handle, doc, child, parent_ax_id, scroll_x, scroll_y, nodes, next_ax_id);
+                    }
+                }
+            }
+        }
+
+        let root_id = doc.root_element().id();
+        walk(self, &doc, root_id, 1, scroll_x, scroll_y, &mut nodes, &mut next_ax_id);
+        encode_accessibility_tree(tree_seq, 0, &nodes)
     }
 
     #[wasm_bindgen(js_name = "setMediaType")]
@@ -849,5 +1339,50 @@ mod tests {
         assert_eq!(cursors[3], 0x12); // CursorRegions
         let region_count = u16::from_le_bytes([cursors[18], cursors[19]]);
         assert!(region_count >= 1, "expected at least 1 pointer region for <a href>");
+    }
+
+    #[test]
+    fn tall_document_reports_scrollable_height_viewport_cursors_and_a11y() {
+        let html = r#"<!doctype html>
+        <html><head><title>Tall Test</title><style>
+          body { margin: 0; font-family: sans-serif; }
+          .spacer { height: 2200px; }
+          a.target { display: block; margin-top: 300px; width: 140px; height: 30px; }
+        </style></head>
+        <body>
+          <h1>Top Heading</h1>
+          <a class="target" href="https://example.com/next">Next Page</a>
+          <input type="text" placeholder="Search" />
+          <div class="spacer"></div>
+        </body></html>"#;
+
+        let dom = DomHandle::new(html, "https://example.com/");
+        dom.set_viewport(800, 600);
+
+        let pkt0 = dom.render_bvs_frame(0, 0, 1.0, 1, 0, 0, 0, 0, 0, &[], &[]);
+        let content_h = f32::from_le_bytes(pkt0[12..16].try_into().unwrap());
+        let sy0 = f32::from_le_bytes(pkt0[20..24].try_into().unwrap());
+        assert!(content_h >= 2200.0, "expected content_h >= 2200, got {content_h}");
+        assert_eq!(sy0, 0.0);
+
+        let pkt_scrolled = dom.render_bvs_frame(0, 500, 1.0, 2, 0, 1, 0, 0, 0, &[], &[]);
+        let sy1 = f32::from_le_bytes(pkt_scrolled[20..24].try_into().unwrap());
+        assert_eq!(sy1, 500.0, "scroll_y must not be clamped to 0 on tall docs");
+
+        let cur0 = dom.bvs_cursor_regions(0.0, 0.0);
+        let cur300 = dom.bvs_cursor_regions(0.0, 300.0);
+        let top0 = f32::from_le_bytes(cur0[24..28].try_into().unwrap());
+        let top300 = f32::from_le_bytes(cur300[24..28].try_into().unwrap());
+        assert!(
+            ((top0 - 300.0) - top300).abs() < 1.0,
+            "cursor regions must be in viewport space: top0={top0}, top300={top300}"
+        );
+
+        let ax = dom.bvs_accessibility_tree(1, 0, 0.0, 0.0);
+        assert!(ax.len() > 30, "expected non-empty AccessibilityTree frame");
+        assert_eq!(u16::from_le_bytes([ax[0], ax[1]]), 0x4256);
+        assert_eq!(ax[3], 0x0a);
+        let node_count = u32::from_le_bytes(ax[22..26].try_into().unwrap());
+        assert!(node_count >= 4, "expected RootWebArea + heading + link + textbox, got {node_count}");
     }
 }

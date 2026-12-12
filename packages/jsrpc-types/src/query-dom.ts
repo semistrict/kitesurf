@@ -467,6 +467,10 @@ export interface QueryDomMethods {
     args: EmptyArgs;
     result: { frame?: Uint8Array; error?: string };
   };
+  bvsAccessibilityTree: {
+    args: { treeSeq?: number };
+    result: { frame?: Uint8Array; error?: string };
+  };
   // Resolve font bytes by URL or by engine key fallback.
   getFontUrlData: {
     args: { url?: string; key?: string };

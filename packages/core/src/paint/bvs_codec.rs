@@ -15,7 +15,22 @@ pub const MSG_DEFINE_FONT: u8 = 0x02;
 pub const MSG_DEFINE_IMAGE: u8 = 0x03;
 pub const MSG_DEFINE_DISPLAY_LIST: u8 = 0x04;
 pub const MSG_SCENE_FRAME: u8 = 0x06;
+pub const MSG_ACCESSIBILITY_TREE: u8 = 0x0a;
 pub const MSG_CURSOR_REGIONS: u8 = 0x12;
+
+pub const AX_FLAG_FOCUSABLE: u16 = 1 << 0;
+pub const AX_FLAG_FOCUSED: u16 = 1 << 1;
+pub const AX_FLAG_DISABLED: u16 = 1 << 2;
+pub const AX_FLAG_CHECKED: u16 = 1 << 3;
+pub const AX_FLAG_CHECKED_MIXED: u16 = 1 << 4;
+pub const AX_FLAG_EXPANDED: u16 = 1 << 5;
+pub const AX_FLAG_HAS_EXPANDED: u16 = 1 << 6;
+pub const AX_FLAG_SELECTED: u16 = 1 << 7;
+pub const AX_FLAG_REQUIRED: u16 = 1 << 8;
+pub const AX_FLAG_READONLY: u16 = 1 << 9;
+pub const AX_FLAG_MULTILINE: u16 = 1 << 10;
+pub const AX_FLAG_PRESSED: u16 = 1 << 11;
+pub const AX_FLAG_MODAL: u16 = 1 << 12;
 
 pub const OP_SAVE: u8 = 0x01;
 pub const OP_RESTORE: u8 = 0x02;
@@ -207,6 +222,22 @@ pub struct BvsCursorRegion {
     pub rect: BvsRect,
     pub cursor: u8,
     pub flags: u8,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BvsAxNode {
+    pub node_id: u32,
+    pub parent_id: u32,
+    pub backend_dom_node_id: u32,
+    pub role: String,
+    pub name: String,
+    pub description: String,
+    pub value: String,
+    pub bounds: Option<BvsRect>,
+    pub flags: u16,
+    pub heading_level: u8,
+    pub live: u8,
+    pub href: String,
 }
 
 pub enum BvsShader<'a> {
@@ -626,4 +657,30 @@ pub fn encode_cursor_regions(scroll_x: f32, scroll_y: f32, regions: &[BvsCursorR
         w.u8(r.flags);
     }
     BvsWriter::wrap_envelope(MSG_CURSOR_REGIONS, &w.buf)
+}
+
+pub fn encode_accessibility_tree(
+    tree_seq: u64,
+    focused_node_id: u32,
+    nodes: &[BvsAxNode],
+) -> Vec<u8> {
+    let mut w = BvsWriter::new(64 + nodes.len() * 64);
+    w.u64(tree_seq);
+    w.u32(focused_node_id);
+    w.u32(nodes.len() as u32);
+    for n in nodes {
+        w.u32(n.node_id);
+        w.u32(n.parent_id);
+        w.u32(n.backend_dom_node_id);
+        w.str(&n.role);
+        w.str(&n.name);
+        w.str(&n.description);
+        w.str(&n.value);
+        w.opt_rect(n.bounds);
+        w.u16(n.flags);
+        w.u8(n.heading_level);
+        w.u8(n.live);
+        w.str(&n.href);
+    }
+    BvsWriter::wrap_envelope(MSG_ACCESSIBILITY_TREE, &w.buf)
 }
