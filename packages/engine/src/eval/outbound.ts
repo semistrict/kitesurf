@@ -85,6 +85,8 @@ export interface OutboundProps {
   externalOutbound?: ExternalOutbound;
   // The host's egress transport; unlike externalOutbound, it keeps the engine's egress policy.
   egress?: ExternalOutbound;
+  // Isolate-local registry key for `egress` when crossing structured-clone boundaries.
+  egressKey?: string;
   engineIsolateId?: string;
   localTraceParent?: import("../tracing.ts").SpanContext;
   mainFrameId?: string;
@@ -199,7 +201,7 @@ export type SandboxOutboundExports = {
 };
 
 /** Outbound props a caller supplies; the override seals in the connection's outbound hooks. */
-export type CallerOutboundProps = Omit<OutboundProps, "externalOutbound" | "egress">;
+export type CallerOutboundProps = Omit<OutboundProps, "externalOutbound" | "egress" | "egressKey">;
 
 export interface SandboxOutboundOverride {
   readonly external: boolean;
@@ -349,16 +351,32 @@ function createSessionOutboundHandle(send: SessionOutbound): SessionOutboundHand
   };
 }
 
+const MAX_REGISTERED_EGRESS = 256;
+const registeredEgress = new Map<string, ExternalOutbound>();
+
+function registerEgress(egress: ExternalOutbound): string {
+  const key = crypto.randomUUID();
+  if (registeredEgress.size >= MAX_REGISTERED_EGRESS) {
+    const oldest = registeredEgress.keys().next().value;
+    if (oldest !== undefined) registeredEgress.delete(oldest);
+  }
+  registeredEgress.set(key, egress);
+  return key;
+}
+
 export function createSandboxOutboundOverride(
   exports: SandboxOutboundExports,
   env: SandboxOutboundEnv,
   externalOutbound?: ExternalOutbound,
   egress?: ExternalOutbound,
 ): SandboxOutboundOverride {
+  const effectiveEgress = externalOutbound ? undefined : egress;
+  const egressKey = effectiveEgress ? registerEgress(effectiveEgress) : undefined;
   const seal = (props: CallerOutboundProps): OutboundProps => ({
     ...props,
     externalOutbound,
-    egress: externalOutbound ? undefined : egress,
+    egress: effectiveEgress,
+    egressKey,
     engineIsolateId: engineIsolateId(),
   });
   return {
@@ -370,7 +388,10 @@ export function createSandboxOutboundOverride(
       } as Fetcher;
     },
     loaded(props) {
-      return exports.SandboxOutbound({ props: { ...seal(props), pageRealm: true } });
+      // `exports.SandboxOutbound({ props })` structured-clones `props`; omit `egress` and
+      // resolve via `egressKey` so host JS egress objects never throw DataCloneError.
+      const { egress: _omitEgress, ...cloneable } = seal(props);
+      return exports.SandboxOutbound({ props: { ...cloneable, pageRealm: true } });
     },
     session(props) {
       const sealed = { ...seal(props), pageRealm: true };
@@ -509,7 +530,9 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     const pageRealm = sealed && props.pageRealm === true;
     const externalOutbound = props?.externalOutbound;
     const hostEgress = externalOutbound !== undefined;
-    const transport = externalOutbound ?? props?.egress;
+    const resolvedEgress =
+      props?.egress ?? (props?.egressKey ? registeredEgress.get(props.egressKey) : undefined);
+    const transport = externalOutbound ?? resolvedEgress;
     const headerOrigin = request.headers.get("x-kitesurf-page-origin") ?? "";
     // "null" may narrow sealed identity to opaque; other header values cannot replace it.
     const pageOrigin =
