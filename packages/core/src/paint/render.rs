@@ -787,20 +787,20 @@ mod tests {
         assert!(op_count >= 3, "expected multiple paint ops, got {op_count}");
 
         let dl_frame = &packet[32..32 + dl_len];
-        assert_eq!(u16::from_le_bytes([dl_frame[0], dl_frame[1]]), 0x5642);
+        assert_eq!(u16::from_le_bytes([dl_frame[0], dl_frame[1]]), 0x4256);
         assert_eq!(dl_frame[2], 1); // BVS v1
         assert_eq!(dl_frame[3], 0x04); // DefineDisplayList
 
         let sf_off = 32 + dl_len;
         let sf_len = u32::from_le_bytes(packet[sf_off..sf_off + 4].try_into().unwrap()) as usize;
         let sf_frame = &packet[sf_off + 4..sf_off + 4 + sf_len];
-        assert_eq!(u16::from_le_bytes([sf_frame[0], sf_frame[1]]), 0x5642);
+        assert_eq!(u16::from_le_bytes([sf_frame[0], sf_frame[1]]), 0x4256);
         assert_eq!(sf_frame[2], 1);
         assert_eq!(sf_frame[3], 0x06); // SceneFrame
 
         let cursors = dom.bvs_cursor_regions(0.0, 0.0);
         assert!(cursors.len() >= 20, "expected CursorRegions envelope");
-        assert_eq!(u16::from_le_bytes([cursors[0], cursors[1]]), 0x5642);
+        assert_eq!(u16::from_le_bytes([cursors[0], cursors[1]]), 0x4256);
         assert_eq!(cursors[3], 0x12); // CursorRegions
         let region_count = u16::from_le_bytes([cursors[18], cursors[19]]);
         assert!(region_count >= 1, "expected at least 1 pointer region for <a href>");
