@@ -495,12 +495,12 @@ impl DomHandle {
             let Some(styles) = node.primary_styles() else {
                 continue;
             };
-            let tag = el.name.local.as_ref();
+            let tag: &str = &el.name.local;
             let is_editable = matches!(tag, "input" | "textarea")
                 || el
                     .attrs
                     .iter()
-                    .any(|a| a.name.local.as_ref() == "contenteditable");
+                    .any(|a| &*a.name.local == "contenteditable");
             let cursor = match styles.get_inherited_ui().cursor.keyword {
                 CssCursor::Pointer => 1u8,
                 CssCursor::Text => 2u8,
@@ -527,9 +527,7 @@ impl DomHandle {
                 CssCursor::Auto => {
                     if is_editable {
                         2u8
-                    } else if tag == "a"
-                        && el.attrs.iter().any(|a| a.name.local.as_ref() == "href")
-                    {
+                    } else if tag == "a" && el.attrs.iter().any(|a| &*a.name.local == "href") {
                         1u8
                     } else if matches!(tag, "button" | "select") {
                         1u8
@@ -755,5 +753,56 @@ impl DomHandle {
         }))
         .ok()
         .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_bvs_frame_emits_valid_bvs_v1_envelopes_and_cursor_regions() {
+        let html = r#"<!doctype html>
+        <html><head><style>
+          body { margin: 0; background: #102030; color: #fff; font-family: sans-serif; }
+          .card { width: 200px; height: 80px; border-radius: 8px;
+                  background: linear-gradient(90deg, #ff0000, #0000ff);
+                  box-shadow: 0 4px 12px rgba(0,0,0,0.4); }
+          a { display: inline-block; width: 120px; height: 30px; }
+        </style></head>
+        <body>
+          <div class="card">Hello Browsish DO!</div>
+          <a href="https://example.com">Click me</a>
+        </body></html>"#;
+
+        let dom = DomHandle::from_html_with_url(html, "https://example.com/");
+        dom.set_viewport(800, 600);
+        let packet = dom.render_bvs_frame(1, 0, 1.0, &[], &[]);
+        assert!(packet.len() > 40, "expected non-empty BVS frame packet");
+
+        let dl_id = u64::from_le_bytes(packet[0..8].try_into().unwrap());
+        let op_count = u32::from_le_bytes(packet[24..28].try_into().unwrap());
+        let dl_len = u32::from_le_bytes(packet[28..32].try_into().unwrap()) as usize;
+        assert_ne!(dl_id, 0);
+        assert!(op_count >= 3, "expected multiple paint ops, got {op_count}");
+
+        let dl_frame = &packet[32..32 + dl_len];
+        assert_eq!(u16::from_le_bytes([dl_frame[0], dl_frame[1]]), 0x5642);
+        assert_eq!(dl_frame[2], 1); // BVS v1
+        assert_eq!(dl_frame[3], 0x04); // DefineDisplayList
+
+        let sf_off = 32 + dl_len;
+        let sf_len = u32::from_le_bytes(packet[sf_off..sf_off + 4].try_into().unwrap()) as usize;
+        let sf_frame = &packet[sf_off + 4..sf_off + 4 + sf_len];
+        assert_eq!(u16::from_le_bytes([sf_frame[0], sf_frame[1]]), 0x5642);
+        assert_eq!(sf_frame[2], 1);
+        assert_eq!(sf_frame[3], 0x06); // SceneFrame
+
+        let cursors = dom.bvs_cursor_regions(0.0, 0.0);
+        assert!(cursors.len() >= 20, "expected CursorRegions envelope");
+        assert_eq!(u16::from_le_bytes([cursors[0], cursors[1]]), 0x5642);
+        assert_eq!(cursors[3], 0x12); // CursorRegions
+        let region_count = u16::from_le_bytes([cursors[18], cursors[19]]);
+        assert!(region_count >= 1, "expected at least 1 pointer region for <a href>");
     }
 }
