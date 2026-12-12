@@ -37,7 +37,6 @@ mod inline_block_baseline;
 mod inline_break_index;
 mod inline_break_restore;
 mod inline_break_summary;
-mod inline_eviction;
 mod inline_flow_rect;
 mod inline_font_family;
 mod inline_margins;

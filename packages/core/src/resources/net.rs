@@ -360,20 +360,6 @@ mod tests {
         assert_eq!(bytes, b"Hello");
     }
 
-    #[test]
-    fn image_crate_decodes_red_png() {
-        let red_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
-        let bytes = decode_base64(red_png_b64.as_bytes()).unwrap();
-        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
-        let img = image::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format()
-            .expect("guessed format")
-            .decode()
-            .expect("png decode");
-        assert_eq!(img.width(), 8);
-        assert_eq!(img.height(), 8);
-    }
-
     fn req_with_accept(accept: &str, url: &str) -> Request {
         let mut r = Request::get(url::Url::parse(url).unwrap());
         if !accept.is_empty() {

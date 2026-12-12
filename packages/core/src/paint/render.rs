@@ -775,7 +775,7 @@ mod tests {
           <a href="https://example.com">Click me</a>
         </body></html>"#;
 
-        let dom = DomHandle::from_html_with_url(html, "https://example.com/");
+        let dom = DomHandle::new(html, "https://example.com/");
         dom.set_viewport(800, 600);
         let packet = dom.render_bvs_frame(1, 0, 1.0, &[], &[]);
         assert!(packet.len() > 40, "expected non-empty BVS frame packet");

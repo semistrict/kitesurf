@@ -72,7 +72,7 @@ fn an_outside_marker_is_shaped_from_its_items_style() {
 
 #[test]
 fn outside_markers_are_painted() {
-    let scene = |list_style| page(list_style).render_scene(0, 0, 0, 0, false, true);
+    let scene = |list_style| page(list_style).render_bvs_frame(1, 0, 1.0, &[], &[]);
     let disc = scene("disc outside");
     assert_ne!(disc, scene("none"));
     assert_ne!(scene("square outside"), disc);
