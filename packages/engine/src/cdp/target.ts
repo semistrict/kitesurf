@@ -30,7 +30,6 @@ import {
   subtreeBudgetError,
 } from "./dom-frontend.ts";
 import { detachWebMcpSession } from "./webmcp.ts";
-import { stopSceneStreams } from "./scene-stream.ts";
 import { cancelAndRemoveTargetWheelQueues, stopAndRemoveWheelQueue } from "./wheel-queue.ts";
 import { unregisterIsolateLimitListenersForTarget } from "../eval/limit-registry.ts";
 import { registerCookieJar, unregisterCookieJar, cookieKeyFor } from "./cookie-jar-registry.ts";
@@ -145,7 +144,6 @@ export const targetDomain = defineDomain("Target", {
         }
       }
       if (ctx.client.autoAttach && ctx.client.connectionMode === "page") {
-        announceRendererTarget(ctx);
         announceEngineTarget(ctx);
         announceExistingOopifTargets(ctx);
       }
@@ -167,9 +165,6 @@ export const targetDomain = defineDomain("Target", {
 
     "Target.getTargetInfo": (ctx, req) => {
       const id = req.params?.targetId ?? BROWSER_TARGET_ID;
-      if (id === RENDERER_TARGET_ID) {
-        return { targetInfo: rendererTargetInfo(ctx) };
-      }
       if (id === ENGINE_TARGET_ID) {
         return { targetInfo: engineTargetInfo(ctx) };
       }
@@ -233,11 +228,6 @@ export const targetDomain = defineDomain("Target", {
 
     "Target.attachToTarget": (ctx, req) => {
       const id = req.params!.targetId;
-      if (id === RENDERER_TARGET_ID) {
-        const sessionId = announceRendererTarget(ctx);
-        if (!sessionId) throw new Error("pageRenderer is disabled");
-        return { sessionId };
-      }
       if (id === ENGINE_TARGET_ID) {
         return { sessionId: announceEngineTarget(ctx) };
       }
@@ -323,9 +313,6 @@ export const targetDomain = defineDomain("Target", {
         }
         ctx.browser.networkEvents.forgetSession(sessionId);
         endSessionInterception(ctx.connectionId, sessionId);
-        if (sessionId === ctx.browser.rendererSessionId) {
-          ctx.browser.rendererSessionId = null;
-        }
       }
       return {};
     },
@@ -471,24 +458,6 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
     dropTargetImages(ctx.connectionId, id);
   }
   const existed = ctx.browser.targets.delete(id);
-  stopSceneStreams(ctx.browser, id);
-  if (ctx.browser.screencasts.size === 0 && ctx.browser.rendererManager) {
-    // Each page uses a unique resource scope, so closed targets leave unreuseable images/fonts
-    // in the renderer's wasm heap. Recycle it once idle and above the wasm high-water threshold.
-    const RENDERER_IDLE_RECYCLE_WASM_BYTES = 36 * 1024 * 1024;
-    const RENDERER_BUSY_RECYCLE_WASM_BYTES = 48 * 1024 * 1024;
-    let hasLivePage = false;
-    for (const remaining of ctx.browser.targets.values()) {
-      if (remaining.pageScript) {
-        hasLivePage = true;
-        break;
-      }
-    }
-    ctx.browser.rendererManager.recycleIfIdle(
-      hasLivePage ? "wasm high-water recycle" : "idle wasm high-water recycle",
-      hasLivePage ? RENDERER_BUSY_RECYCLE_WASM_BYTES : RENDERER_IDLE_RECYCLE_WASM_BYTES,
-    );
-  }
   if (existed) {
     ctx.emit({
       method: "Target.targetDestroyed",
@@ -647,35 +616,6 @@ export function emitFrameTarget(ctx: DispatchCtx, frame: FrameState): string | n
   return sessionId;
 }
 
-export const RENDERER_TARGET_ID = "kitesurf-page-renderer";
-
-function rendererTargetInfo(ctx: DispatchCtx) {
-  return {
-    targetId: RENDERER_TARGET_ID,
-    type: "worker",
-    title: "PageRenderer",
-    url: "kitesurf://renderer/page-renderer.js",
-    attached: ctx.browser.rendererSessionId !== null,
-    canAccessOpener: false,
-    browserContextId: "default",
-  };
-}
-
-export function announceRendererTarget(ctx: DispatchCtx): string | null {
-  if (ctx.browser.rendererSessionId) return ctx.browser.rendererSessionId;
-  const sessionId = makeSessionId();
-  ctx.browser.rendererSessionId = sessionId;
-  ctx.emit({
-    method: "Target.attachedToTarget",
-    params: {
-      sessionId,
-      targetInfo: { ...rendererTargetInfo(ctx), attached: true },
-      waitingForDebugger: false,
-    },
-  });
-  return sessionId;
-}
-
 export const ENGINE_TARGET_ID = "kitesurf-engine";
 
 function engineTargetInfo(ctx: DispatchCtx) {
@@ -759,31 +699,6 @@ export const engineSession = defineSessionMethods("engine", {
     "Runtime.getHeapUsage": (ctx) => {
       const { accountedBytes } = engineMemoryBreakdown(ctx.browser);
       return heapUsage(accountedBytes);
-    },
-  },
-});
-
-export const rendererSession = defineSessionMethods("renderer", {
-  fallback: () => ({}),
-  methods: {
-    "Runtime.enable": (ctx, req) => {
-      ctx.emit({
-        method: "Runtime.executionContextCreated",
-        params: {
-          context: {
-            id: 1,
-            origin: "kitesurf://renderer",
-            name: "PageRenderer",
-            uniqueId: "kitesurf-renderer-context",
-          },
-        },
-        sessionId: req.sessionId,
-      });
-      return {};
-    },
-    "Runtime.getHeapUsage": (ctx) => {
-      const mem = ctx.browser.rendererManager?.memoryStats();
-      return heapUsage(mem?.bytes ?? 0);
     },
   },
 });

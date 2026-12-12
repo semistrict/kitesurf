@@ -24,7 +24,6 @@
   "dependencies": {
     "@kitesurf/dom-shim": "workspace:*",
     "@kitesurf/jsrpc-types": "workspace:*",
-    "@kitesurf/page-renderer": "workspace:*",
     "@kitesurf/worker-script": "workspace:*",
     "@kitesurf/page-script": "workspace:*",
     "@kitesurf/script-gate": "workspace:*",

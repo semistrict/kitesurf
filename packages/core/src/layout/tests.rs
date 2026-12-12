@@ -44,7 +44,6 @@ mod inline_margins;
 mod intersection_geometry;
 mod list_marker;
 mod list_marker_w9;
-mod masking_filters;
 mod nested_inline_abspos;
 mod nowrap_leading_inline_box;
 mod offset_parent_fixed;

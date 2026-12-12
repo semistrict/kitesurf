@@ -10,7 +10,6 @@ import wasmGlueSource from "../../../core/pkg/kitesurf_core.glue.js";
 import coreWasmModule from "../../../core/pkg/kitesurf_core_bg.wasm";
 import { DOM_SHIM_SOURCE } from "@kitesurf/dom-shim";
 import { INTERNAL_STATE_SOURCE, PAGE_SCRIPT_SOURCE } from "@kitesurf/page-script";
-import type { RenderPortStub } from "@kitesurf/jsrpc-types/page-renderer";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
 import type {
   PageScriptEntrypoint,
@@ -64,7 +63,6 @@ export interface PageScriptStub extends PageScriptSession {
   killIsolate?(reason?: string, opts?: { atOnce?: boolean }): Promise<unknown> | void;
   setUpstreamEventHandler?(handler: UpstreamEventHandler | null): void;
   armAwaitLoad?(): void;
-  getRenderPort(): Promise<RenderPortStub>;
 }
 
 type CtxWithExports = SessionContext & {

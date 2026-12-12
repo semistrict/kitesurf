@@ -38,14 +38,7 @@ import {
   type QueryDomResult,
 } from "./page-session.ts";
 import { emitOopifExecutionContext, emitOopifExecutionContextDestroyed } from "./runtime.ts";
-import {
-  applyTtyNavParams,
-  DEFAULT_TTY_CELL_HEIGHT_PX,
-  DEFAULT_TTY_CELL_WIDTH_PX,
-} from "../tty/nav-params.ts";
 import { navigateSourceOf } from "@kitesurf/page-script/source-scan";
-import { ttyFocusStylesheet, ttyUaStylesheet } from "../tty/stylesheet.ts";
-import { deliverEarlyScene, earlySceneRequest, wakeSceneStream } from "./scene-stream.ts";
 import {
   cancelAndRemoveTargetWheelQueues,
   findWheelQueues,
@@ -160,7 +153,6 @@ import { walkRedirects } from "../eval/redirect-walk.ts";
 import { navigationFetchMetadata } from "../fetch-metadata.ts";
 import { schemefulSite } from "../public-suffix.ts";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
-import { PageRendererManager, withTimeout } from "../eval/page-renderer.ts";
 import { headersToRecord, type NetworkEventTracker } from "./network-events.ts";
 import { effectiveExtraHeaders } from "./network.ts";
 import { isWorkerUpstreamEvent } from "./dedicated-workers.ts";
@@ -351,79 +343,14 @@ function navigationReferrerSource(
   return { source, policy: leaving.referrerPolicy };
 }
 
-function getRendererManager(ctx: DispatchCtx, target?: TargetState): PageRendererManager {
-  if (!ctx.browser.rendererManager) {
-    ctx.browser.rendererManager = new PageRendererManager(
-      ctx.env,
-      ctx.ctx,
-      ctx.connectionId,
-      ctx.browser.attributionHeaders,
-      ctx.browser.workerBudget,
-      {
-        width: target?.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH,
-        height: target?.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT,
-      },
-    );
-  }
-  return ctx.browser.rendererManager;
-}
-
-async function renderViaPageRenderer(
-  ctx: DispatchCtx,
-  target: TargetState,
-  opts: {
-    format: string;
-    quality: number;
-    omitBackground: boolean;
-    sinceSeq?: number;
-    clip?: { x: number; y: number; width: number; height: number };
-    documentCrop?: boolean;
-    partialKey?: string;
-    encodedLimit?: number;
-    images?: "raw" | "encoded";
-  },
-): Promise<
-  | {
-      bytes?: Uint8Array;
-      unchanged?: boolean;
-      seq: number;
-      scrollX: number;
-      scrollY: number;
-    }
-  | { failed: string; stage: "record" | "rasterize" }
-> {
-  const manager = getRendererManager(ctx, target);
-  const ps = target.pageScript;
-  if (!ps) {
-    return { failed: "no PageScript loaded", stage: "record" };
-  }
-  const tracer = ctx.env.HOST_TRACER;
-  const traced = !!tracer && tracer.getSpanContext() !== null;
-  const res = await traceSpan(tracer, "render.frame", () =>
-    manager.renderFrame(ps, { ...opts, traced }),
-  );
-  if (res.ok && res.unchanged === true) {
-    return {
-      unchanged: true,
-      seq: res.seq,
-      scrollX: res.scrollX,
-      scrollY: res.scrollY,
-    };
-  }
-  if (!res.ok || !res.bytes || res.bytes.length === 0) {
-    const reason = res.error ?? "unknown render failure";
-    console.warn("kitesurf: pageRenderer renderFrame failed:", reason);
-    return {
-      failed: reason,
-      stage: res.stage === "record" ? "record" : "rasterize",
-    };
-  }
-  return {
-    bytes: res.bytes,
-    seq: res.seq,
-    scrollX: res.scrollX,
-    scrollY: res.scrollY,
-  };
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label}: timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
 }
 
 type ScreenshotFormat = "png" | "jpeg" | "webp";
@@ -1011,478 +938,22 @@ export const pageDomain = defineDomain("Page", {
       return {};
     },
 
-    "Page.captureScreenshot": async ({ ctx, target }, req) => {
-      try {
-        const reqFormat = req.params?.format;
-        const format: ScreenshotFormat =
-          reqFormat === "jpeg" ? "jpeg" : reqFormat === "webp" ? "webp" : "png";
-        const reqQuality = req.params?.quality;
-        const quality =
-          typeof reqQuality === "number" && reqQuality >= 1 && reqQuality <= MAX_IMAGE_QUALITY
-            ? reqQuality
-            : DEFAULT_IMAGE_QUALITY;
-        const omitBackground = req.params?.omitBackground === true;
-        assertSupportedClipScale(req.params?.clip, target.deviceScaleFactor);
-        let capture = await resolveScreenshotCapture(ctx, target, req.params);
-        let clip = capture.clip;
-        assertScreenshotRasterLimits(capture.width, capture.height, format);
-
-        const pageUrl = target.url || "https://kitesurf.local/";
-        let ps = target.pageScript;
-        for (let attempt = 1; ps; attempt++) {
-          const generation = target.navigateGeneration;
-          const __drainStart = Date.now();
-          let drainInfo: Record<string, unknown> | null = null;
-          let __graceTimer: ReturnType<typeof setTimeout> | null = null;
-          try {
-            // A full-document capture drains unscoped: an unloaded image at the document bottom
-            // starts at the measured height, outside any rect sized from it.
-            const drain = stubQueryDom(ps, "awaitPendingResources", {
-              timeoutMs: RENDER_DRAIN_TIMEOUT_MS,
-              ...(capture.fullDocument
-                ? {}
-                : {
-                    scope: clip
-                      ? {
-                          mode: "rect",
-                          x: clip.x,
-                          y: clip.y,
-                          w: clip.width,
-                          h: clip.height,
-                        }
-                      : { mode: "viewport" },
-                  }),
-            }).catch(() => null);
-            const drainResult = await traceSpan(
-              ctx.env.HOST_TRACER,
-              "screenshot.drain_resources",
-              () =>
-                Promise.race([
-                  drain,
-                  new Promise((resolve) => {
-                    __graceTimer = setTimeout(
-                      () => resolve({ raced: true }),
-                      RENDER_DRAIN_TIMEOUT_MS + RENDER_DRAIN_GRACE_MS,
-                    );
-                  }),
-                ]),
-            );
-            drainInfo = isRecord(drainResult) && !Array.isArray(drainResult) ? drainResult : null;
-          } catch {
-          } finally {
-            clearTimerIfSet(__graceTimer);
-          }
-          const __drainMs = Date.now() - __drainStart;
-          await captureOopifFrames(
-            ctx,
-            target,
-            __drainStart + RENDER_DRAIN_TIMEOUT_MS + RENDER_DRAIN_GRACE_MS - Date.now(),
-          );
-          capture = await remeasureAfterDrain(ctx, target, req.params, capture, format);
-          clip = capture.clip;
-          const __rpcStart = Date.now();
-          const viaRenderer = await renderViaPageRenderer(ctx, target, {
-            format,
-            quality,
-            omitBackground,
-            ...(clip ? { clip } : {}),
-            ...(clip && capture.fullDocument ? { documentCrop: true } : {}),
-            encodedLimit: MAX_SCREENSHOT_ENCODED_BYTES,
-            ...(ctx.browser.screencasts.has(target.targetId)
-              ? {}
-              : { partialKey: partialKeyFor(ctx, target) }),
-          });
-          const __rpcMs = Date.now() - __rpcStart;
-          const __drainDetail =
-            drainInfo &&
-            (drainInfo.raced === true || drainInfo.timedOut === true || __drainMs > 2_000)
-              ? ` drainDetail=${JSON.stringify(drainInfo)}`
-              : "";
-          if (ctx.browser.cdpDebug || __drainDetail !== "" || __drainMs + __rpcMs > 1_000) {
-            console.log(
-              `[screenshot] phases: drain=${__drainMs}ms render=${__rpcMs}ms url=${target.url ?? "?"}${__drainDetail}`,
-            );
-          }
-          if ("failed" in viaRenderer) {
-            // A navigation that started during the capture unloads this document; capture its
-            // replacement, as Chrome captures whatever document is committed.
-            const replaced = !!target.blankReady || target.navigateGeneration !== generation;
-            if (replaced && attempt < SCREENSHOT_NAVIGATION_ATTEMPTS) {
-              ps = await sessionOf(ctx, target).ready();
-              capture = await resolveScreenshotCapture(ctx, target, req.params);
-              clip = capture.clip;
-              assertScreenshotRasterLimits(capture.width, capture.height, format);
-              continue;
-            }
-            throw rendererFailure(viaRenderer.failed, capture.width, capture.height);
-          }
-          if (viaRenderer.bytes && viaRenderer.bytes.length > 0) {
-            return { data: bytesToBase64(viaRenderer.bytes) };
-          }
-          throw new Error("Page.captureScreenshot failed: renderer returned no bytes");
-        }
-
-        let html: string | null = null;
-        const leased = ensureTargetDom(target);
-        if (leased) {
-          const epochAtLease = target.domEpoch;
-          target.dom = null;
-          try {
-            await inlineStylesheets(
-              leased,
-              pageUrl,
-              ctx.browser.sandboxOutbound,
-              ctx.connectionId,
-              {
-                cache: ctx.browser.styleCache,
-                tracker: ctx.browser.networkEvents,
-                loaderId: target.loaderId,
-                frameId: target.frameId,
-              },
-            );
-            html = leased.snapshotHTML(0);
-          } finally {
-            returnScreenshotDomLease(target, leased, epochAtLease);
-          }
-        }
-        if (!html) {
-          if (target.fallbackHtmlReleased) throw releasedFallbackError("Page.captureScreenshot");
-          return { data: TINY_TRANSPARENT_PNG_B64 };
-        }
-        const width = target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH;
-        const height = target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT;
-        const { renderHtmlToImage } = await import("../wasm.ts");
-        const bytes = renderHtmlToImage(html, pageUrl, width, height, format, quality);
-        if (bytes.length === 0) {
-          return {
-            data: TINY_TRANSPARENT_PNG_B64,
-            error: "renderHtmlToImage returned empty",
-          };
-        }
-        return { data: bytesToBase64(bytes) };
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith("Page.captureScreenshot failed:")) {
-          throw err;
-        }
-        return {
-          data: TINY_TRANSPARENT_PNG_B64,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
+    "Page.captureScreenshot": async () => {
+      throw new Error("Page.captureScreenshot is disabled in BVS-only Kitesurf builds");
     },
 
-    "Page.printToPDF": async ({ ctx, target }, req) => {
-      try {
-        const inchToPx = 96;
-        const paperWidthIn =
-          typeof req.params?.paperWidth === "number" && req.params.paperWidth > 0
-            ? req.params.paperWidth
-            : DEFAULT_PDF_PAPER_WIDTH_INCHES;
-        const paperHeightIn =
-          typeof req.params?.paperHeight === "number" && req.params.paperHeight > 0
-            ? req.params.paperHeight
-            : DEFAULT_PDF_PAPER_HEIGHT_INCHES;
-        const landscape = req.params?.landscape === true;
-        const preferCSSPageSize = req.params?.preferCSSPageSize === true;
-        const omitBackground = req.params?.omitBackground === true;
-        const readMarginIn = (v: unknown) =>
-          typeof v === "number" && Number.isFinite(v) && v > 0
-            ? Math.min(v, MAX_PDF_MARGIN_INCHES) * inchToPx
-            : 0;
-        const printBackground = req.params?.printBackground === true;
-        const pdfLayout: PdfPageLayout = {
-          width: Math.round(paperWidthIn * inchToPx),
-          height: Math.round(paperHeightIn * inchToPx),
-          cssPageSize: false,
-          marginTopPx: readMarginIn(req.params?.marginTop),
-          marginRightPx: readMarginIn(req.params?.marginRight),
-          marginBottomPx: readMarginIn(req.params?.marginBottom),
-          marginLeftPx: readMarginIn(req.params?.marginLeft),
-        };
-
-        if (!target.pageScript) {
-          return {
-            data: EMPTY_PDF_B64,
-            error: "no PageScript for target (PDF requires live paint dom)",
-          };
-        }
-        const pdfPs = target.pageScript;
-        const prevMedia = target.emulatedMedia;
-        if (prevMedia !== "print") {
-          try {
-            await stubQueryDom(pdfPs, "setMediaType", {
-              media: "print",
-              quiet: true,
-            });
-            target.emulatedMedia = "print";
-          } catch {}
-        }
-        {
-          let pdfGraceTimer: ReturnType<typeof setTimeout> | null = null;
-          try {
-            await traceSpan(ctx.env.HOST_TRACER, "pdf.drain_resources", () =>
-              Promise.race([
-                stubQueryDom(pdfPs, "awaitPendingResources", {
-                  timeoutMs: RENDER_DRAIN_TIMEOUT_MS,
-                  upgradeFonts: true,
-                }).catch(() => null),
-                new Promise((resolve) => {
-                  pdfGraceTimer = setTimeout(
-                    () => resolve(null),
-                    RENDER_DRAIN_TIMEOUT_MS + RENDER_DRAIN_GRACE_MS,
-                  );
-                }),
-              ]),
-            );
-          } catch {
-          } finally {
-            clearTimerIfSet(pdfGraceTimer);
-          }
-        }
-        // pageBoxJson flushes layout, so read it after the drain's font upgrade dirties it.
-        try {
-          const pbResp = await stubQueryDom(pdfPs, "pageBoxJson", {});
-          if (pbResp?.ok && typeof pbResp.json === "string") {
-            applyPdfPageBoxJson(pbResp.json, preferCSSPageSize, pdfLayout);
-          }
-        } catch {}
-        if (landscape && !pdfLayout.cssPageSize) {
-          const tmp = pdfLayout.width;
-          pdfLayout.width = pdfLayout.height;
-          pdfLayout.height = tmp;
-        }
-        let bgSuppressed = false;
-        if (!printBackground) {
-          try {
-            const r = await stubQueryDom(pdfPs, "setSuppressBackgrounds", {
-              enabled: true,
-            });
-            bgSuppressed = r?.ok === true;
-          } catch {}
-        }
-        try {
-          const manager = getRendererManager(ctx, target);
-          const viaRenderer = await traceSpan(ctx.env.HOST_TRACER, "render.pdf", () =>
-            manager.renderPdf(pdfPs, {
-              paperWidth: pdfLayout.width,
-              paperHeight: pdfLayout.height,
-              omitBackground,
-              marginTop: pdfLayout.marginTopPx,
-              marginRight: pdfLayout.marginRightPx,
-              marginBottom: pdfLayout.marginBottomPx,
-              marginLeft: pdfLayout.marginLeftPx,
-            }),
-          );
-          if (viaRenderer.ok && viaRenderer.bytes && viaRenderer.bytes.length > 0) {
-            return { data: bytesToBase64(viaRenderer.bytes) };
-          }
-          return {
-            data: EMPTY_PDF_B64,
-            error: viaRenderer.error ?? "pageRenderer returned no bytes",
-          };
-        } catch (err) {
-          return {
-            data: EMPTY_PDF_B64,
-            error: err instanceof Error ? err.message : String(err),
-          };
-        } finally {
-          await restorePdfState(target, prevMedia, bgSuppressed);
-        }
-      } catch (err) {
-        return {
-          data: EMPTY_PDF_B64,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
-    },
-
-    "Page.startScreencast": async ({ ctx, target }, req) => {
-      const existing = ctx.browser.screencasts.get(target.targetId);
-      const reqFormat = req.params?.format;
-      const format: "png" | "jpeg" =
-        reqFormat === "png" || reqFormat === "jpeg" ? reqFormat : "jpeg";
-      const quality = clampInt(req.params?.quality, 1, MAX_IMAGE_QUALITY, DEFAULT_IMAGE_QUALITY);
-      const { width: maxWidth, height: maxHeight } = clampViewport(
-        clampInt(req.params?.maxWidth, MIN_SCREENCAST_DIMENSION, MAX_SIDE, DEFAULT_VIEWPORT_WIDTH),
-        clampInt(
-          req.params?.maxHeight,
-          MIN_SCREENCAST_DIMENSION,
-          MAX_SIDE,
-          DEFAULT_VIEWPORT_HEIGHT,
-        ),
-      );
-      const everyNthFrame = clampInt(
-        req.params?.everyNthFrame,
-        1,
-        MAX_SCREENCAST_EVERY_NTH_FRAME,
-        1,
-      );
-      const minFrameIntervalMs = clampInt(
-        req.params?.minFrameIntervalMs,
-        MIN_SCREENCAST_FRAME_INTERVAL_MS,
-        MAX_SCREENCAST_FRAME_INTERVAL_MS,
-        POLL_INTERVAL_MS,
-      );
-      const maxInFlight = clampInt(
-        req.params?.maxFramesInFlight ?? req.params?.maxInFlight,
-        1,
-        MAX_SCREENCAST_FRAMES_IN_FLIGHT,
-        1,
-      );
-      const nextOwner = req.sessionId || undefined;
-      const configurationVersion = ++target.screencastConfigurationVersion;
-      const state: ScreencastState = existing ?? {
-        format,
-        quality,
-        maxWidth,
-        maxHeight,
-        everyNthFrame,
-        pollIntervalMs: minFrameIntervalMs,
-        maxInFlight,
-        wheelQueue: getWheelQueue(ctx.browser, target.targetId, nextOwner),
-        ownerSessionId: nextOwner,
-        configurationVersion,
-        appliedConfigurationVersion: configurationVersion - 1,
-        lastAckedSeq: 0,
-        frameSeq: 0,
-        lastRenderedMutationSeq: -1,
-        pendingAckSessionId: null,
-        pendingAckSetAt: 0,
-        stopped: false,
-        consecutiveRenderFailures: 0,
-        lastRenderError: null,
-        framesDropped: 0,
+    "Page.printToPDF": async () => {
+      return {
+        data: EMPTY_PDF_B64,
+        error: "Page.printToPDF is disabled in BVS-only Kitesurf builds",
       };
-      state.configurationVersion = configurationVersion;
-      if (!existing) {
-        ctx.browser.screencasts.set(target.targetId, state);
-        ctx.ctx.waitUntil(screencastLoop(ctx, target, state));
-      }
-
-      let formerDrain: Promise<unknown> | null = null;
-      if (existing && existing.ownerSessionId !== nextOwner) {
-        const formerOwner = existing.ownerSessionId;
-        const formerQueues = [...findWheelQueues(ctx.browser, target.targetId, formerOwner)];
-        for (const formerQueue of formerQueues) {
-          moveWheelQueue(ctx.browser, target.targetId, formerOwner, nextOwner, formerQueue);
-        }
-        const drains = formerQueues.map((formerQueue) =>
-          formerQueue.stop().then(() => {
-            removeWheelQueue(ctx.browser, target.targetId, nextOwner, formerQueue);
-          }),
-        );
-        existing.ownerSessionId = nextOwner;
-        existing.wheelQueue = getWheelQueue(ctx.browser, target.targetId, nextOwner);
-        existing.lastAckedSeq = existing.frameSeq;
-        existing.pendingAckSessionId = null;
-        existing.pendingAckSetAt = 0;
-        const drainBarrier = Promise.all(drains);
-        setWheelHandoffDrain(ctx.browser, target.targetId, formerOwner, drainBarrier);
-        formerDrain = drainBarrier;
-      }
-
-      const previousConfiguration = target.screencastConfigurationBarrier;
-      let releaseConfiguration!: () => void;
-      target.screencastConfigurationBarrier = new Promise<void>((resolve) => {
-        releaseConfiguration = resolve;
-      });
-      await previousConfiguration;
-      try {
-        if (
-          state.stopped ||
-          ctx.browser.wsClosing ||
-          ctx.browser.targets.get(target.targetId) !== target ||
-          ctx.browser.screencasts.get(target.targetId) !== state
-        )
-          return {};
-        if (target.screencastConfigurationVersion !== configurationVersion) {
-          if (formerDrain) await formerDrain;
-          return {};
-        }
-
-        target.viewportWidth = maxWidth;
-        target.viewportHeight = maxHeight;
-        if (target.pageScript) {
-          try {
-            await stubQueryDom(target.pageScript, "setViewport", {
-              width: maxWidth,
-              height: maxHeight,
-              mobile: target.viewportMobile,
-            });
-          } catch {}
-        }
-        if (formerDrain) await formerDrain;
-        if (
-          state.stopped ||
-          ctx.browser.wsClosing ||
-          ctx.browser.targets.get(target.targetId) !== target ||
-          ctx.browser.screencasts.get(target.targetId) !== state ||
-          target.screencastConfigurationVersion !== configurationVersion
-        )
-          return {};
-
-        state.format = format;
-        state.quality = quality;
-        state.maxWidth = maxWidth;
-        state.maxHeight = maxHeight;
-        state.everyNthFrame = everyNthFrame;
-        state.pollIntervalMs = minFrameIntervalMs;
-        state.maxInFlight = maxInFlight;
-        state.lastRenderedMutationSeq = -1;
-        state.appliedConfigurationVersion = configurationVersion;
-        state.wake?.();
-
-        ctx.emit({
-          method: "Page.screencastVisibilityChanged",
-          params: { visible: true },
-          sessionId: state.ownerSessionId,
-        });
-        return {};
-      } finally {
-        releaseConfiguration();
-      }
     },
 
-    "Page.stopScreencast": ({ ctx, target }, req) => {
-      const state = ctx.browser.screencasts.get(target.targetId);
-      if (state && state.ownerSessionId === (req.sessionId || undefined)) {
-        state.stopped = true;
-        state.wake?.();
-        stopAndRemoveWheelQueue(
-          ctx.browser,
-          target.targetId,
-          state.ownerSessionId,
-          state.wheelQueue,
-        );
-        ctx.browser.screencasts.delete(target.targetId);
-      }
-      return {};
-    },
+    "Page.startScreencast": async () => ({}),
 
-    "Page.screencastFrameAck": ({ ctx, target }, req) => {
-      const state = ctx.browser.screencasts.get(target.targetId);
-      if (!state) return {};
-      const rawAckId = req.params?.sessionId ?? -1;
-      const ackId =
-        typeof rawAckId === "number" && Number.isInteger(rawAckId)
-          ? Math.min(rawAckId, state.frameSeq)
-          : -1;
-      target.screencastAckCount = (target.screencastAckCount ?? 0) + 1;
-      if (target.screencastAckCount % 5 === 1) {
-        console.log(
-          `[kitesurf-screencast] ack #${target.screencastAckCount} ` +
-            `ackId=${ackId} pendingAck=${state.pendingAckSessionId} ` +
-            `frameSeq=${state.frameSeq}`,
-        );
-      }
-      if (state.pendingAckSessionId !== null && ackId >= state.pendingAckSessionId) {
-        state.pendingAckSessionId = null;
-        state.pendingAckSetAt = 0;
-      }
-      if (ackId > state.lastAckedSeq) state.lastAckedSeq = ackId;
-      state.wake?.();
-      return {};
-    },
+    "Page.stopScreencast": () => ({}),
+
+    "Page.screencastFrameAck": () => ({}),
   },
 });
 
@@ -1564,12 +1035,6 @@ async function navigatePage(
     target.refetchOnPushState = parsedNavUrl.searchParams.get("ks_refetch_on_pushstate") === "1";
     if (parsedNavUrl.searchParams.has("ks_refetch_on_pushstate")) {
       parsedNavUrl.searchParams.delete("ks_refetch_on_pushstate");
-      url = parsedNavUrl.toString();
-    }
-    if (
-      ksParams?._kitesurfInternal !== true &&
-      applyTtyNavParams(parsedNavUrl.searchParams, ctx.browser)
-    ) {
       url = parsedNavUrl.toString();
     }
   } catch {}
@@ -2744,7 +2209,6 @@ async function pushNavigateToPageScriptInner(
     const sessionStorageSeed = await sharedSessionStorage?.seed();
     const initialCookies = jarForTarget(ctx, target).documentCookieString(url);
     const ps = pendingPageScript;
-    const earlyScene = earlySceneRequest(ctx.browser, target.targetId);
     const raNavStart = ctx.analytics.now();
     const summary = await traceSpan(ctx.env.HOST_TRACER, "init.pagescript_navigate", async (s) => {
       const tracer = ctx.env.HOST_TRACER;
@@ -2771,20 +2235,6 @@ async function pushNavigateToPageScriptInner(
         ...((target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme) !== undefined
           ? { darkColorScheme: target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme }
           : {}),
-        ...(ctx.browser.ttyUaCss
-          ? {
-              ttyUaCss: ctx.browser.ttyUaCss,
-              ttyCellW: ctx.browser.ttyCellW ?? DEFAULT_TTY_CELL_WIDTH_PX,
-              ttyCellH: ctx.browser.ttyCellH ?? DEFAULT_TTY_CELL_HEIGHT_PX,
-              ttyCss: ttyUaStylesheet(
-                ctx.browser.ttyUaCss,
-                ctx.browser.ttyCellH ?? DEFAULT_TTY_CELL_HEIGHT_PX,
-                ctx.browser.ttyCellW ?? DEFAULT_TTY_CELL_WIDTH_PX,
-              ),
-            }
-          : ctx.browser.ttyKeyboard
-            ? { ttyCss: ttyFocusStylesheet }
-            : {}),
         connectionId: ctx.connectionId,
         mainFrameId: target.frameId,
         cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
@@ -2815,7 +2265,6 @@ async function pushNavigateToPageScriptInner(
               viewportMobile: target.viewportMobile,
             }
           : {}),
-        ...(earlyScene ? { earlyScene } : {}),
       });
       ps.armAwaitLoad?.();
 
@@ -2934,8 +2383,7 @@ async function pushNavigateToPageScriptInner(
       return { console: consoleAcc };
     }
     ctx.browser.screencasts.get(target.targetId)?.wake?.();
-    // Wake an RBI stream waiting on this target's new generation as well.
-    wakeSceneStream(ctx.browser, target.targetId);
+    ctx.browser.onPaintDirty?.(target.targetId);
     if (target.scriptExecutionDisabled !== scriptExecutionDisabled) {
       try {
         await stubQueryDom(pendingPageScript, "setScriptExecutionDisabled", {
@@ -4097,62 +3545,13 @@ function pumpOopifFrames(ctx: DispatchCtx, target: TargetState): void {
 }
 
 async function pollOopifFrame(
-  ctx: DispatchCtx,
-  target: TargetState,
-  f: FrameState,
-  child: PageScriptStub,
-  parentPs: PageScriptStub,
+  _ctx: DispatchCtx,
+  _target: TargetState,
+  _f: FrameState,
+  _child: PageScriptStub,
+  _parentPs: PageScriptStub,
 ): Promise<void> {
-  try {
-    const { recordAndRasterizeFrame } = await import("../eval/oopif-render.ts");
-    const manager = getRendererManager(ctx, target);
-    let res;
-    try {
-      res = await withTimeout(
-        recordAndRasterizeFrame(manager, child, {
-          raster: { format: "rgba", omitBackground: false },
-          sinceSeq: f.lastRenderSeq,
-        }),
-        OOPIF_POLL_TIMEOUT_MS,
-        "oopif recordAndRasterizeFrame",
-      );
-    } catch (err) {
-      manager.dispose("oopif poll timed out");
-      throw err;
-    }
-    if (!res.ok) {
-      console.warn(`[kitesurf-oopif] poll re-render failed for ${f.url}: ${res.error}`);
-      return;
-    }
-    if (res.bytes.length === 0) return;
-    if (typeof res.width !== "number" || typeof res.height !== "number") {
-      console.warn(`[kitesurf-oopif] poll re-render: rgba envelope missing dims for ${f.url}`);
-      return;
-    }
-    if (ctx.browser.wsClosing) return;
-    const rc = await withTimeout(
-      parentPs.setFrameBitmap({
-        ownerBackendNodeId: f.ownerBackendNodeId,
-        width: res.width,
-        height: res.height,
-        rgba: res.bytes,
-      }),
-      OOPIF_POLL_TIMEOUT_MS,
-      "oopif setFrameBitmap",
-    );
-    if (rc.ok) {
-      f.lastRenderSeq = typeof res.seq === "number" ? res.seq : f.lastRenderSeq;
-    } else {
-      console.warn(
-        `[kitesurf-oopif] poll setFrameBitmap rc=${rc.rc} for ${f.url}${rc.error ? ": " + rc.error : ""}`,
-      );
-    }
-  } catch (err) {
-    console.warn(
-      `[kitesurf-oopif] poll threw for ${f.url}:`,
-      err instanceof Error ? err.message : String(err),
-    );
-  }
+  // Server-side OOPIF bitmap rasterization is removed in BVS-only builds.
 }
 
 /**
@@ -4449,7 +3848,7 @@ async function spawnOopifPipeline(
   const generationAtStart = target.navigateGeneration;
   const urlAtStart = f.url;
   try {
-    const { spawnAndNavigateFrame, navigatePrespawnedFrame, recordAndRasterizeFrame } =
+    const { spawnAndNavigateFrame, navigatePrespawnedFrame } =
       await import("../eval/oopif-render.ts");
     let viewport: { width: number; height: number } | undefined;
     try {
@@ -4571,35 +3970,6 @@ async function spawnOopifPipeline(
     f.execContextId = ctx.browser.execContextSeq++;
     emitOopifExecutionContext(ctx, f, target.url);
     announceOopifTarget(ctx, f);
-    if (ctx.browser.skipSpeculativeRaster) return;
-    const manager = getRendererManager(ctx, target);
-    const res = await recordAndRasterizeFrame(manager, spawn.stub, {
-      raster: { format: "rgba", omitBackground: false },
-    });
-    if (
-      res.ok &&
-      typeof res.width === "number" &&
-      typeof res.height === "number" &&
-      !browser.wsClosing &&
-      target.navigateGeneration === generationAtStart &&
-      f.pageScript === spawn.stub
-    ) {
-      const rc = await ps.setFrameBitmap({
-        ownerBackendNodeId: f.ownerBackendNodeId,
-        width: res.width,
-        height: res.height,
-        rgba: res.bytes,
-      });
-      if (rc.ok) {
-        f.lastRenderSeq = typeof res.seq === "number" ? res.seq : -1;
-      } else {
-        console.warn(
-          `[kitesurf-oopif] setFrameBitmap rc=${rc.rc} for ${f.url}${rc.error ? ": " + rc.error : ""}`,
-        );
-      }
-    } else if (!res.ok) {
-      console.warn(`[kitesurf-oopif] render failed for ${f.url}: ${res.error}`);
-    }
   } catch (err) {
     console.warn(
       `[kitesurf-oopif] pipeline threw for ${f.url}:`,
@@ -4852,12 +4222,8 @@ export function installUpstreamEventHandler(
       }
       return;
     }
-    if (event === "kitesurf.earlyScene") {
-      deliverEarlyScene(ctx, target, generation, params.reply);
-      return;
-    }
     if (event === "kitesurf.paintDirty") {
-      wakeSceneStream(ctx.browser, target.targetId);
+      ctx.browser.onPaintDirty?.(target.targetId);
       const screencast = ctx.browser.screencasts.get(target.targetId);
       if (screencast) {
         screencast.paintDirty = true;
@@ -6183,365 +5549,3 @@ function clampInt(v: unknown, min: number, max: number, fallback: number): numbe
   if (n > max) return max;
   return n;
 }
-
-const POLL_INTERVAL_MS = 33;
-const IDLE_SCREENCAST_WAKE_MS = 1000;
-const RENDER_FAILURE_LIMIT = 20;
-const NO_DOCUMENT_YET = "no document loaded";
-const NO_DOCUMENT_BACKOFF_MS = 1_000;
-const ACK_TIMEOUT_MS = 30_000;
-
-async function screencastLoop(
-  ctx: DispatchCtx,
-  target: TargetState,
-  state: ScreencastState,
-): Promise<void> {
-  let skipCounter = 0;
-  let placeholderConfigurationVersion = -1;
-  let noDocPlaceholderSent = false;
-
-  console.log(
-    `[kitesurf-screencast] loop start target=${target.targetId} ` +
-      `format=${state.format} quality=${state.quality} ` +
-      `maxWidth=${state.maxWidth} maxHeight=${state.maxHeight} ` +
-      `everyNthFrame=${state.everyNthFrame}`,
-  );
-  const now = makeWallClock(ctx.env);
-  const loopStartedAt = now();
-  let exitReason = "unknown";
-  type InFlightRender = {
-    promise: ReturnType<typeof renderViaPageRenderer>;
-    isCurrent: () => boolean;
-    seq: number;
-    settled: boolean;
-  };
-  let inFlight: InFlightRender | null = null;
-  let seqGeneration = target.navigateGeneration;
-  const renderedOrInFlightSeq = (): number =>
-    Math.max(state.lastRenderedMutationSeq, inFlight?.isCurrent() ? inFlight.seq : -1);
-  const autoStopForAck = (why: string): void => {
-    console.warn(`kitesurf: screencast auto-stop ${why}`);
-    state.stopped = true;
-    ctx.browser.screencasts.delete(target.targetId);
-    stopAndRemoveWheelQueue(ctx.browser, target.targetId, state.ownerSessionId, state.wheelQueue);
-  };
-  try {
-    const sendPlaceholder = async (): Promise<boolean> => {
-      try {
-        const { renderHtmlToImage } = await import("../wasm.ts");
-        const bytes = renderHtmlToImage(
-          PLACEHOLDER_HTML,
-          "https://kitesurf.local/",
-          state.maxWidth,
-          state.maxHeight,
-          state.format,
-          state.quality,
-        );
-        if (
-          bytes.length === 0 ||
-          state.stopped ||
-          ctx.browser.wsClosing ||
-          ctx.browser.screencasts.get(target.targetId) !== state ||
-          state.configurationVersion !== state.appliedConfigurationVersion
-        ) {
-          return false;
-        }
-        emitFrame(bytes, -1);
-        return true;
-      } catch (err) {
-        console.warn("kitesurf: placeholder frame render threw", err);
-        return false;
-      }
-    };
-
-    const sendPlaceholderIfNeeded = async (): Promise<void> => {
-      if (
-        placeholderConfigurationVersion === state.appliedConfigurationVersion ||
-        state.frameSeq - state.lastAckedSeq >= state.maxInFlight
-      ) {
-        return;
-      }
-      if (await sendPlaceholder()) {
-        placeholderConfigurationVersion = state.appliedConfigurationVersion;
-      }
-    };
-
-    const emitFrame = (bytes: Uint8Array, mutationSeq: number, scrollX = 0, scrollY = 0) => {
-      state.lastRenderedMutationSeq = mutationSeq;
-      state.frameSeq += 1;
-      const sid = state.frameSeq;
-      if (state.pendingAckSessionId === null) {
-        state.pendingAckSessionId = sid;
-        state.pendingAckSetAt = now();
-      }
-
-      const recipient = state.ownerSessionId;
-
-      const data = bytesToBase64(bytes);
-      ctx.emit({
-        method: "Page.screencastFrame",
-        params: {
-          data,
-          metadata: {
-            offsetTop: 0,
-            pageScaleFactor: 1,
-            deviceWidth: state.maxWidth,
-            deviceHeight: state.maxHeight,
-            scrollOffsetX: scrollX,
-            scrollOffsetY: scrollY,
-            timestamp: now() / MILLISECONDS_PER_SECOND,
-          },
-          sessionId: sid,
-        },
-        sessionId: recipient,
-      });
-    };
-
-    let targetPeriod = state.pollIntervalMs;
-    let ackPollCap = Math.max(
-      MIN_ACK_POLL_INTERVAL_MS,
-      Math.min(MAX_ACK_POLL_INTERVAL_MS, targetPeriod),
-    );
-    let pacingConfigurationVersion = state.appliedConfigurationVersion;
-    let nextFrameDue = 0;
-    let idleUntil = 0;
-
-    const nap = (ms: number): Promise<void> =>
-      new Promise((resolve) => {
-        const done = (): void => {
-          if (state.wake === wake) state.wake = undefined;
-          resolve();
-        };
-        let timer = setTimeout(done, ms);
-        const wake = (): void => {
-          clearTimeout(timer);
-          timer = setTimeout(done, 0);
-        };
-        state.wake = wake;
-      });
-
-    async function settle(pending: InFlightRender): Promise<void> {
-      const viaRenderer = await pending.promise;
-      if (!pending.isCurrent()) return;
-      if ("failed" in viaRenderer) {
-        state.lastRenderError = viaRenderer.failed;
-        state.framesDropped += 1;
-        if (viaRenderer.stage !== "record") return;
-        if (viaRenderer.failed.includes(NO_DOCUMENT_YET)) {
-          if (!noDocPlaceholderSent && (await sendPlaceholder())) {
-            noDocPlaceholderSent = true;
-          }
-          await new Promise<void>((resolve) => setTimeout(resolve, NO_DOCUMENT_BACKOFF_MS));
-          return;
-        }
-        state.consecutiveRenderFailures += 1;
-        if (state.consecutiveRenderFailures >= RENDER_FAILURE_LIMIT) {
-          console.warn(
-            "kitesurf: screencast record failed " +
-              `${state.consecutiveRenderFailures}x (${viaRenderer.failed})` +
-              " — placeholder until next navigate.",
-          );
-          ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "render failure");
-          void retireStub(target, "renderFailure", "screencast: persistent record failure", {
-            budget: ctx.browser.workerBudget,
-          });
-          placeholderConfigurationVersion = -1;
-          state.consecutiveRenderFailures = 0;
-        }
-        return;
-      }
-      state.consecutiveRenderFailures = 0;
-      state.lastRenderError = null;
-      noDocPlaceholderSent = false;
-      if (viaRenderer.unchanged) {
-        if (viaRenderer.seq > state.lastRenderedMutationSeq) {
-          state.lastRenderedMutationSeq = viaRenderer.seq;
-        }
-        return;
-      }
-      if (viaRenderer.bytes && viaRenderer.bytes.length > 0) {
-        while (state.frameSeq - state.lastAckedSeq >= state.maxInFlight) {
-          if (!pending.isCurrent()) break;
-          if (
-            state.pendingAckSessionId !== null &&
-            now() - state.pendingAckSetAt > ACK_TIMEOUT_MS
-          ) {
-            autoStopForAck("waiting for ack before emit");
-            break;
-          }
-          await nap(ackPollCap);
-        }
-        if (!pending.isCurrent()) return;
-        emitFrame(viaRenderer.bytes, viaRenderer.seq, viaRenderer.scrollX, viaRenderer.scrollY);
-      }
-    }
-
-    while (!state.stopped) {
-      const now0 = now();
-      const until = nextFrameDue - now0;
-      await nap(idleUntil > now0 ? idleUntil - now0 : until > 0 ? Math.min(until, ackPollCap) : 1);
-      idleUntil = 0;
-      if (state.stopped) break;
-      if (
-        state.configurationVersion === state.appliedConfigurationVersion &&
-        state.appliedConfigurationVersion !== pacingConfigurationVersion
-      ) {
-        pacingConfigurationVersion = state.appliedConfigurationVersion;
-        targetPeriod = state.pollIntervalMs;
-        ackPollCap = Math.max(
-          MIN_ACK_POLL_INTERVAL_MS,
-          Math.min(MAX_ACK_POLL_INTERVAL_MS, targetPeriod),
-        );
-        nextFrameDue = 0;
-      }
-
-      ctx.browser.networkEvents.drain();
-
-      if (state.pendingAckSessionId !== null) {
-        const elapsed = now() - state.pendingAckSetAt;
-        if (elapsed > ACK_TIMEOUT_MS) {
-          autoStopForAck(`after ${elapsed} ms with no ack`);
-          break;
-        }
-      }
-      if (
-        inFlight?.settled &&
-        now() < nextFrameDue &&
-        state.frameSeq - state.lastAckedSeq < state.maxInFlight
-      ) {
-        const done = inFlight;
-        inFlight = null;
-        await settle(done);
-        continue;
-      }
-
-      const nowGate = now();
-      if (nowGate < nextFrameDue) continue;
-      nextFrameDue =
-        nextFrameDue === 0 || nowGate - nextFrameDue > targetPeriod
-          ? nowGate + targetPeriod
-          : nextFrameDue + targetPeriod;
-
-      if (state.configurationVersion !== state.appliedConfigurationVersion) {
-        continue;
-      }
-
-      if (!target.pageScript) {
-        await sendPlaceholderIfNeeded();
-        if (inFlight) {
-          const stale = inFlight.promise;
-          inFlight = null;
-          await stale.catch(() => {});
-        }
-        continue;
-      }
-
-      placeholderConfigurationVersion = -1;
-
-      pumpOopifFrames(ctx, target);
-
-      const canIdle =
-        seqGeneration === target.navigateGeneration &&
-        !inFlight &&
-        ![...target.frames.values()].some((f) => f.pageScript);
-      state.paintDirty = false;
-      const pump = await pumpPageTasks(
-        target,
-        PUMP_TASKS_TIMEOUT_MS,
-        canIdle ? state.lastRenderedMutationSeq : undefined,
-        targetPeriod,
-      );
-      if (state.stopped) break;
-      if (pump?.nextRafDelayMs !== undefined && pump.nextRafDelayMs > 0) {
-        nextFrameDue = Math.min(nextFrameDue, now() + pump.nextRafDelayMs);
-      }
-      if (pump?.idle && !inFlight && !state.paintDirty) {
-        idleUntil = now() + IDLE_SCREENCAST_WAKE_MS;
-      }
-
-      if (seqGeneration !== target.navigateGeneration) {
-        seqGeneration = target.navigateGeneration;
-        state.lastRenderedMutationSeq = -1;
-      }
-
-      let next: InFlightRender | null = null;
-      dispatch: {
-        if (state.maxInFlight <= 1) {
-          if (!pump) break dispatch;
-          if (pump.seq <= renderedOrInFlightSeq() && !pump.animating) {
-            break dispatch;
-          }
-        }
-
-        if (state.everyNthFrame > 1) {
-          skipCounter++;
-          if (skipCounter < state.everyNthFrame) break dispatch;
-          skipCounter = 0;
-        }
-
-        const renderGeneration = target.navigateGeneration;
-        const renderPageScript = target.pageScript;
-        if (!renderPageScript) break dispatch;
-        const renderConfigurationVersion = state.configurationVersion;
-        const renderIsCurrent = () =>
-          !state.stopped &&
-          !ctx.browser.wsClosing &&
-          ctx.browser.screencasts.get(target.targetId) === state &&
-          target.navigateGeneration === renderGeneration &&
-          target.pageScript === renderPageScript &&
-          state.configurationVersion === renderConfigurationVersion &&
-          state.appliedConfigurationVersion === renderConfigurationVersion;
-        if (!renderIsCurrent()) break dispatch;
-        const render: InFlightRender = {
-          seq: pump?.seq ?? -1,
-          settled: false,
-          promise: renderViaPageRenderer(ctx, target, {
-            format: state.format,
-            quality: state.quality,
-            omitBackground: false,
-            sinceSeq: state.lastRenderedMutationSeq,
-            partialKey: partialKeyFor(ctx, target),
-          }),
-          isCurrent: renderIsCurrent,
-        };
-        const markSettled = (): void => {
-          render.settled = true;
-          state.wake?.();
-        };
-        render.promise.then(markSettled, markSettled);
-        next = render;
-      }
-
-      const pending = inFlight;
-      inFlight = next;
-      if (!pending) continue;
-      await settle(pending);
-    }
-  } finally {
-    if (inFlight) {
-      await inFlight.promise.catch(() => {});
-    }
-    exitReason = state.stopped ? "state.stopped" : exitReason;
-    const elapsed = now() - loopStartedAt;
-    console.log(
-      `[kitesurf-screencast] loop end target=${target.targetId} ` +
-        `reason=${exitReason} elapsedMs=${elapsed} ` +
-        `frameSeq=${state.frameSeq} ` +
-        `pendingAck=${state.pendingAckSessionId}`,
-    );
-  }
-}
-
-const PLACEHOLDER_HTML = `<!doctype html>
-<html><head><meta charset="utf-8"><title>kitesurf</title>
-<style>
-  html,body{margin:0;padding:0;background:#1e1e1e;color:#bbb;font:14px sans-serif;height:100%}
-  body{display:flex;align-items:center;justify-content:center;height:100vh}
-  .panel{text-align:center}
-  .panel .title{color:#eee;font-size:18px;margin-bottom:8px}
-  .panel .sub{font-size:13px;color:#888}
-</style></head>
-<body><div class="panel">
-  <div class="title">kitesurf</div>
-  <div class="sub">waiting for navigation…</div>
-</div></body></html>`;

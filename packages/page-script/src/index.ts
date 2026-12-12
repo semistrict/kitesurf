@@ -7,7 +7,6 @@
 // returned function becomes a live capability that extends the session.
 
 import { WorkerEntrypoint, RpcTarget, abortIsolate } from "cloudflare:workers";
-import { pdfScenePages } from "./pdf-stream.ts";
 import { createFrameBitmapDeliveryGate } from "./frame-bitmap-gate.ts";
 import type {
   ArgSpec,
@@ -53,7 +52,6 @@ import {
   type SandboxRestrictions,
 } from "@kitesurf/script-gate";
 import type { CommittedOrigin } from "@kitesurf/jsrpc-types/frame-origin";
-import type { RenderPort as RenderPortContract } from "@kitesurf/jsrpc-types/page-renderer";
 import type { WorkerEventParams } from "@kitesurf/jsrpc-types/dedicated-worker";
 import { deliverWorkerEvent } from "./dedicated-worker.ts";
 import type {
@@ -188,7 +186,6 @@ import {
   paintPrepStats,
   layoutResolveStats,
   rectWithScrollOffset,
-  renderSceneRawPooled,
   scrollBy,
   setScrollOffset,
 } from "./paint.ts";
@@ -417,9 +414,6 @@ import {
   DomHandle,
   setDimsOnlyImages,
   setDarkColorScheme,
-  setTtyUaCss,
-  setTtyCellGrid,
-  monoAdvancePerEm,
   setPixelFreeSession,
   upgradeAuthorFontFace,
   font_families_json,
@@ -745,34 +739,21 @@ function scrollForKey(key: string, init: KeyScrollInit | undefined): void {
     }
   }
 
-  const ttyKeyboard = init?.ttyKeyboard === true;
-  const cellHeight = Number(ksInternals.ttyCellHeight) || 0;
-  const cellWidth = Number(ksInternals.ttyCellWidth) || 0;
-  const lineHeight = cellHeight || DEFAULT_KEY_SCROLL_STEP_PX;
-  const lineWidth = cellWidth || DEFAULT_KEY_SCROLL_STEP_PX;
+  const lineHeight = DEFAULT_KEY_SCROLL_STEP_PX;
+  const lineWidth = DEFAULT_KEY_SCROLL_STEP_PX;
   const pageHeight = Math.max(lineHeight, state.paintViewportH - lineHeight);
   let scrollDeltaX = 0;
   let scrollDeltaY = 0;
-  if (init?.ctrlKey) {
-    if (!ttyKeyboard) return;
-    const halfPage = Math.max(
-      lineHeight,
-      Math.floor(state.paintViewportH / (2 * lineHeight)) * lineHeight,
-    );
-    if (key === "f") scrollDeltaY = pageHeight;
-    else if (key === "b") scrollDeltaY = -pageHeight;
-    else if (key === "d") scrollDeltaY = halfPage;
-    else if (key === "u") scrollDeltaY = -halfPage;
-  } else {
+  if (!init?.ctrlKey) {
     const isSpace = key === " " || key === "Spacebar";
     if (isSpace && (focused?.tagName === "BUTTON" || focused?.tagName === "SUMMARY")) return;
-    if (key === "ArrowDown" || (ttyKeyboard && !init?.shiftKey && key === "j")) {
+    if (key === "ArrowDown") {
       scrollDeltaY = lineHeight;
-    } else if (key === "ArrowUp" || (ttyKeyboard && !init?.shiftKey && key === "k")) {
+    } else if (key === "ArrowUp") {
       scrollDeltaY = -lineHeight;
-    } else if (key === "ArrowRight" || (ttyKeyboard && !init?.shiftKey && key === "l")) {
+    } else if (key === "ArrowRight") {
       scrollDeltaX = lineWidth;
-    } else if (key === "ArrowLeft" || (ttyKeyboard && !init?.shiftKey && key === "h")) {
+    } else if (key === "ArrowLeft") {
       scrollDeltaX = -lineWidth;
     } else if (key === "PageDown" || (isSpace && !init?.shiftKey)) {
       scrollDeltaY = pageHeight;
@@ -786,9 +767,7 @@ function scrollForKey(key: string, init: KeyScrollInit | undefined): void {
   if (typeof scrollByWheel === "function" && typeof scrollTarget?._id === "number") {
     try {
       if (scrollByWheel(scrollTarget._id, scrollDeltaX, scrollDeltaY)) return;
-    } catch (error) {
-      console.warn("[kitesurf-tty] scrollByWheel failed:", String(error));
-    }
+    } catch {}
   }
   scrollBy(scrollDeltaX, scrollDeltaY);
 }
@@ -2774,46 +2753,6 @@ interface ScenePatch {
   scene: Uint8Array;
 }
 
-interface ScrollScenePatches {
-  scene: Uint8Array | null;
-  partialClip: SceneClip | null;
-  patches: ScenePatch[];
-}
-
-function renderScrollScenePatches(
-  renderClip: DomHandle["renderSceneClip"],
-  scrollClips: number[][],
-  scrollX: number,
-  scrollY: number,
-  clientWire: boolean,
-): ScrollScenePatches {
-  let scene: Uint8Array | null = null;
-  let partialClip: SceneClip | null = null;
-  const patches: ScenePatch[] = [];
-  for (const [x, y, width, height] of scrollClips) {
-    const clip = { x: x + scrollX, y: y + scrollY, w: width, h: height };
-    const patchScene = renderClip(
-      clip.x,
-      clip.y,
-      Math.min(MAX_SCENE_CLIP_DIMENSION_PX, width),
-      Math.min(MAX_SCENE_CLIP_DIMENSION_PX, height),
-      false,
-      clientWire,
-      false,
-    );
-    if (!patchScene || patchScene.length === 0) {
-      throw new Error("renderSceneClip returned empty");
-    }
-    if (!scene) {
-      scene = patchScene;
-      partialClip = clip;
-    } else {
-      patches.push({ clip, scene: patchScene });
-    }
-  }
-  return { scene, partialClip, patches };
-}
-
 let awaitingIframeInstalls = false;
 const IFRAME_INSTALL_WAIT_MS = 5_000;
 
@@ -4225,13 +4164,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       } catch {}
       state.darkColorScheme = navigateOptions.darkColorScheme;
     }
-    if (
-      navigateOptions &&
-      typeof navigateOptions.ttyUaCss === "number" &&
-      navigateOptions.ttyUaCss > 0
-    ) {
-      forceMonoFace();
-    }
     if (startupPixelFree) {
       try {
         setPixelFreeSession(true);
@@ -4246,49 +4178,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("end", "fonts");
     markPhase("fontsMs");
 
-    if (
-      navigateOptions &&
-      typeof navigateOptions.ttyUaCss === "number" &&
-      navigateOptions.ttyUaCss > 0 &&
-      typeof navigateOptions.ttyCss === "string" &&
-      navigateOptions.ttyCss.length > 0
-    ) {
-      try {
-        const DEFAULT_TTY_CELL_WIDTH_PX = 8;
-        const DEFAULT_TTY_CELL_HEIGHT_PX = 17;
-        const cellWidth =
-          typeof navigateOptions.ttyCellW === "number" && navigateOptions.ttyCellW > 0
-            ? navigateOptions.ttyCellW
-            : DEFAULT_TTY_CELL_WIDTH_PX;
-        const cellHeight =
-          typeof navigateOptions.ttyCellH === "number" && navigateOptions.ttyCellH > 0
-            ? navigateOptions.ttyCellH
-            : DEFAULT_TTY_CELL_HEIGHT_PX;
-        ksInternals.ttyCellWidth = cellWidth;
-        ksInternals.ttyCellHeight = cellHeight;
-        const ratio = monoAdvancePerEm();
-        if (ratio > 0) {
-          const fontPx = cellWidth / ratio;
-          setTtyUaCss(navigateOptions.ttyCss.replace(/\{\{FONT_PX\}\}/g, String(fontPx)));
-          setTtyCellGrid(cellWidth, cellHeight);
-          console.log(
-            `[kitesurf-tty] sheet installed: cell=${cellWidth}x${cellHeight} ` +
-              `advance/em=${ratio.toFixed(4)} font-size=${fontPx.toFixed(3)}px`,
-          );
-        } else {
-          setTtyCellGrid(0, 0);
-          console.warn("[kitesurf-tty] no mono face registered; sheet NOT installed");
-        }
-      } catch (e) {
-        console.warn("[kitesurf-tty] sheet install failed:", String(e));
-      }
-    } else if (
-      navigateOptions &&
-      typeof navigateOptions.ttyCss === "string" &&
-      navigateOptions.ttyCss.length > 0
-    ) {
-      setTtyUaCss(navigateOptions.ttyCss);
-    }
     emitNavigateDiagnostic("start", "parse");
 
     const sourceDoctype = source.doctype;
@@ -4588,13 +4477,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         getExternalSheetRules: (nodeId: number) => externalSheetRulesForNode(nodeId),
         getScrollOffset: () => ({ x: state.scrollX, y: state.scrollY }),
         setScrollOffset: (x: number, y: number) => setScrollOffset(x, y),
-        setWheelScrollOffset: (x: number, y: number) =>
-          setScrollOffset(
-            x,
-            y,
-            Number(navigateOptions?.ttyCellW) || 0,
-            Number(navigateOptions?.ttyCellH) || 0,
-          ),
+        setWheelScrollOffset: (x: number, y: number) => setScrollOffset(x, y, 0, 0),
         armTransitionDrain,
       }),
     );
@@ -4864,16 +4747,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       const fontsStart = Date.now();
       await scanFaces;
       bundleExec.push(`fonts-block:${Date.now() - fontsStart}ms`);
-    }
-    if (
-      navigateOptions?.earlyScene &&
-      state.sandbox.scripts &&
-      !state.scriptExecutionDisabled &&
-      (startupHasClassicRegular || startupModuleScriptCount > 0)
-    ) {
-      const earlySceneStart = nowMs();
-      await sendEarlyScene(navigateOptions.earlyScene);
-      bundleExec.push(`early-scene:${Math.round(nowMs() - earlySceneStart)}ms`);
     }
     let scriptCount = 0;
     let legacyPlan: ReturnType<typeof planScripts> | null = null;
@@ -5295,25 +5168,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     abortIsolate(`kitesurf: ${why}`);
   }
 
-  makeRenderPort(): RenderPortContract & Rpc.RpcTargetBranded {
-    const host = this;
-    class RenderPort extends RpcTarget implements RenderPortContract {
-      recordScene(args: QueryDomArgs<"recordScene">) {
-        return host.queryDom("recordScene", args || {});
-      }
-      getPaintResources(args: QueryDomArgs<"getPaintResources">) {
-        return host.queryDom("getPaintResources", args || {});
-      }
-      getFontUrlData(args: QueryDomArgs<"getFontUrlData">) {
-        return host.queryDom("getFontUrlData", args || {});
-      }
-      recordPdfScenes(args: QueryDomArgs<"recordPdfScenes">) {
-        return host.queryDom("recordPdfScenes", args || {});
-      }
-    }
-    return new RenderPort();
-  }
-
   openSession(init: ReceivedSessionInit | undefined): RetainedPageScriptSessionTarget {
     try {
       // Props, not env: page modules share this worker and can import its env.
@@ -5366,9 +5220,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         meta: WireMeta,
       ): Promise<PageScriptReply<M>> {
         return invokeSessionMethod(self, method, params || {}, meta || {});
-      }
-      makeRenderPort() {
-        return self.makeRenderPort();
       }
       async close() {
         // Let the load drain settle before the parent proceeds to kill this isolate.
@@ -6531,18 +6382,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         return queryDomParseStylesheet(queryArgs);
       case "enumerateStyleSheets":
         return queryDomEnumerateStyleSheets(state);
-      case "getSceneStats":
-        return queryDomSceneStats();
       case "pumpTasks":
         return queryDomPumpTasks(queryArgs);
-      case "recordScene":
-        return queryDomRecordScene(state, queryArgs);
+      case "recordBvsFrame":
+        return queryDomRecordBvsFrame(state, queryArgs);
+      case "bvsCursorRegions":
+        return queryDomBvsCursorRegions();
       case "getFontUrlData":
         return queryDomGetFontUrlData(queryArgs);
-      case "getPaintResources":
-        return queryDomGetPaintResources(state, queryArgs);
-      case "recordPdfScenes":
-        return queryDomRecordPdfScenes(queryArgs);
       case "getComputedStyle":
       case "getRect":
       case "elementFromPoint":
@@ -7030,46 +6877,6 @@ function appendLinkedStyleSheets(
   }
 }
 
-function queryDomSceneStats(): QueryDomResult<"getSceneStats"> {
-  const recordStartedAt = Date.now();
-  const seqNow = getInternalState().mutationSeq | 0;
-  const { paint, fresh: isFreshPaint } = takePaintPrep();
-  if (!paint) {
-    return {
-      seq: seqNow,
-      error: "ensurePaintDom returned null",
-    } satisfies QueryDomResult<"getSceneStats">;
-  }
-  prepareCachedPaint(paint, isFreshPaint);
-  const prepFinishedAt = Date.now();
-  let statsJson = "";
-  try {
-    statsJson = paint.renderSceneStats(state.scrollX, state.scrollY) || "";
-  } catch (e) {
-    invalidatePaintDom();
-    return {
-      seq: seqNow,
-      error: errorMessage(e),
-    } satisfies QueryDomResult<"getSceneStats">;
-  }
-  const recordFinishedAt = Date.now();
-  if (!statsJson) {
-    invalidatePaintDom();
-    return {
-      seq: seqNow,
-      error: "renderSceneStats returned empty",
-    } satisfies QueryDomResult<"getSceneStats">;
-  }
-  return {
-    seq: getInternalState().mutationSeq | 0,
-    scrollX: state.scrollX,
-    scrollY: state.scrollY,
-    prepMs: prepFinishedAt - recordStartedAt,
-    recordMs: recordFinishedAt - prepFinishedAt,
-    statsJson,
-  } satisfies QueryDomResult<"getSceneStats">;
-}
-
 async function queryDomPumpTasks(
   queryArgs: Record<string, unknown>,
 ): Promise<QueryDomResult<"pumpTasks">> {
@@ -7097,52 +6904,6 @@ async function queryDomPumpTasks(
   } satisfies QueryDomResult<"pumpTasks">;
 }
 
-interface QueryDomRecordSceneWake {
-  armWake: boolean;
-  pumped: number;
-  pumpMs: number;
-  nextRafDelayMs: number | undefined;
-  seqNow: number;
-  sinceSeq: number | null;
-}
-
-interface QueryDomRecordSceneContext {
-  pageState: QueryDomActiveState;
-  queryArgs: Record<string, unknown>;
-  wake: QueryDomRecordSceneWake;
-  internalState: ReturnType<typeof getInternalState>;
-  epochDamageSize: number;
-  epochLayoutDirty: boolean;
-  rawImages: boolean;
-  omitBg: boolean;
-  clientWire: boolean;
-  allowPartial: boolean;
-  baseSeq: number;
-  paint: DomHandle;
-  clip: ReturnType<typeof readSceneClip>;
-  hasClip: boolean;
-  documentCrop: boolean;
-  scrollDx: number;
-  scrollDy: number;
-  scrolled: boolean;
-  allowScrollShift: boolean;
-  partialPlan: ReturnType<typeof planPartialScene>;
-}
-
-type QueryDomRecordScenePreparation =
-  | { kind: "response"; response: QueryDomResult<"recordScene"> }
-  | { kind: "ready"; context: QueryDomRecordSceneContext };
-
-type QueryDomRecordSceneRender =
-  | { kind: "response"; response: QueryDomResult<"recordScene"> }
-  | {
-      kind: "rendered";
-      scene: Uint8Array;
-      emittedPartial: boolean;
-      partialClip: ReturnType<typeof planPartialScene>["partialClip"];
-      extraPatches: ScenePatch[];
-    };
-
 function armRecordSceneIdleWake(armWake: boolean, seq: number): boolean {
   if (!armWake) return false;
   const idle =
@@ -7153,41 +6914,33 @@ function armRecordSceneIdleWake(armWake: boolean, seq: number): boolean {
   return idle;
 }
 
-function isRecordSceneUnchanged(wake: QueryDomRecordSceneWake): boolean {
-  return (
-    wake.sinceSeq !== null &&
-    wake.seqNow <= wake.sinceSeq &&
-    wake.seqNow !== 0 &&
-    state.scrollX === state.lastRecordScrollX &&
-    state.scrollY === state.lastRecordScrollY &&
-    state.paintViewportW === state.lastRecordViewportW &&
-    state.paintViewportH === state.lastRecordViewportH &&
-    !isAnimating()
-  );
-}
-
-async function queryDomRecordScene(
-  pageState: QueryDomActiveState,
+async function queryDomRecordBvsFrame(
+  _pageState: QueryDomActiveState,
   queryArgs: Record<string, unknown>,
-): Promise<QueryDomResult<"recordScene">> {
-  // Scene-stream and screencast wake thresholds are tracked independently.
+): Promise<QueryDomResult<"recordBvsFrame">> {
   const armWake = queryArgs.armWake === true;
   if (typeof queryArgs.armWake === "boolean") armPaintWake(null, "scene");
   let pumped = -1;
   let pumpMs = 0;
   let nextRafDelayMs: number | undefined;
   if (queryArgs.pumpRaf === true) {
-    const { frameIntervalMs }: { frameIntervalMs?: unknown } = queryArgs;
-    const pumpResult = await pumpPageTasksAsDriver(frameIntervalMs);
+    const pumpResult = await pumpPageTasksAsDriver(queryArgs.frameIntervalMs);
     pumped = pumpResult.pumped;
     pumpMs = pumpResult.pumpMs;
     nextRafDelayMs = pumpResult.nextRafDelayMs;
   }
-  for (const push of [...getInternalState().pendingCanvasPushes]) push();
   const seqNow = getInternalState().mutationSeq | 0;
   const sinceSeq = typeof queryArgs.sinceSeq === "number" ? queryArgs.sinceSeq | 0 : null;
-  const wake = { armWake, pumped, pumpMs, nextRafDelayMs, seqNow, sinceSeq };
-  if (isRecordSceneUnchanged(wake)) {
+  if (
+    sinceSeq !== null &&
+    seqNow <= sinceSeq &&
+    seqNow !== 0 &&
+    state.scrollX === state.lastRecordScrollX &&
+    state.scrollY === state.lastRecordScrollY &&
+    state.paintViewportW === state.lastRecordViewportW &&
+    state.paintViewportH === state.lastRecordViewportH &&
+    !isAnimating()
+  ) {
     return {
       unchanged: true,
       seq: seqNow,
@@ -7197,315 +6950,86 @@ async function queryDomRecordScene(
       nextRafDelayMs,
       scrollX: state.scrollX,
       scrollY: state.scrollY,
-    } satisfies QueryDomResult<"recordScene">;
+    } satisfies QueryDomResult<"recordBvsFrame">;
   }
-  const preparation = prepareQueryDomRecordScene(pageState, queryArgs, wake);
-  if (preparation.kind === "response") return preparation.response;
-  const rendered = renderQueryDomScene(preparation.context);
-  if (rendered.kind === "response") return rendered.response;
-  return finishQueryDomRecordScene(preparation.context, rendered);
-}
-
-// A scene stream's first frame of this document, recorded the way the stream records its own so
-// that its later records patch this one; it runs no frame callbacks, as no script has run yet.
-async function sendEarlyScene(request: { producer?: "client" }): Promise<void> {
-  try {
-    requireQueryDomDocument(state);
-    const reply = await queryDomRecordScene(state, {
-      ...(request.producer === "client" ? { producer: "client" } : {}),
-      sinceSeq: -1,
-      baseSeq: -1,
-      allowPartial: false,
-      inlineResources: true,
-    });
-    if (reply.scene && reply.scene.length > 0) {
-      sendUpstreamEvent({ event: "kitesurf.earlyScene", params: { reply } });
-      // The event leaves the isolate only when the page yields, and the scripts that follow may
-      // not yield until they have all run.
-      await nativeSleep(0);
-    }
-  } catch {}
-}
-
-function prepareQueryDomRecordScene(
-  pageState: QueryDomActiveState,
-  queryArgs: Record<string, unknown>,
-  wake: QueryDomRecordSceneWake,
-): QueryDomRecordScenePreparation {
-  const omitBg = queryArgs.omitBackground === true;
-  const clientWire = queryArgs.producer === "client";
-  const rawImages = queryArgs.images === "raw";
-  const internalState = getInternalState();
-  const allowPartial = queryArgs.allowPartial === true;
-  const baseSeq = typeof queryArgs.baseSeq === "number" ? queryArgs.baseSeq | 0 : -1;
-  const epochLayoutDirty = !!internalState.layoutDirtySinceRecord;
-  const epochDamage = internalState.damageNodes;
-  const epochDamageSize = epochDamage.size;
-  // An interleaved scene record can invalidate the renderer's base sequence.
-  const epochBase = internalState.lastRecordSeq | 0;
   const { paint, fresh: isFreshPaint } = takePaintPrep();
   if (!paint) {
     return {
-      kind: "response",
-      response: {
-        scene: new Uint8Array(0),
-        seq: wake.seqNow,
-        error: "ensurePaintDom returned null (serialize/parse failed)",
-        scrollX: state.scrollX,
-        scrollY: state.scrollY,
-      } satisfies QueryDomResult<"recordScene">,
-    };
+      seq: seqNow,
+      error: "ensurePaintDom returned null",
+      scrollX: state.scrollX,
+      scrollY: state.scrollY,
+    } satisfies QueryDomResult<"recordBvsFrame">;
   }
   prepareCachedPaint(paint, isFreshPaint);
-  const clip = readSceneClip(queryArgs.clip);
-  const hasClip = clip !== null;
-  const scrollDx = state.scrollX - state.lastRecordScrollX;
-  const scrollDy = state.scrollY - state.lastRecordScrollY;
-  const scrolled = scrollDx !== 0 || scrollDy !== 0;
-  const allowScrollShift = queryArgs.allowScrollShift === true;
-  const partialPlan = planPartialScene({
-    paint,
-    allowPartial,
-    clientWire,
-    epochLayoutDirty,
-    baseSeq,
-    epochBase,
-    scrolled,
-    allowScrollShift,
-    scrollDeltaX: scrollDx,
-    scrollDeltaY: scrollDy,
-    sinceSeq: wake.sinceSeq,
-    hasClip,
-    epochDamage,
-    viewportWidth: state.paintViewportW || 0,
-    viewportHeight: state.paintViewportH || 0,
-  });
-  const context: QueryDomRecordSceneContext = {
-    pageState,
-    queryArgs,
-    wake,
-    internalState,
-    epochDamageSize,
-    epochLayoutDirty,
-    rawImages,
-    omitBg,
-    clientWire,
-    allowPartial,
-    baseSeq,
-    paint,
-    clip,
-    hasClip,
-    documentCrop: hasClip && queryArgs.documentCrop === true,
-    scrollDx,
-    scrollDy,
-    scrolled,
-    allowScrollShift,
-    partialPlan,
-  };
-  const skip = queryDomRecordSceneSkipResult(context);
-  if (skip) return { kind: "response", response: skip };
-  return { kind: "ready", context };
-}
-
-function queryDomRecordSceneSkipResult(
-  context: QueryDomRecordSceneContext,
-): QueryDomResult<"recordScene"> | null {
-  if (context.partialPlan.unchangedReason === "noDamage") {
-    return {
-      unchanged: true,
-      seq: context.wake.seqNow,
-      idle: armRecordSceneIdleWake(context.wake.armWake, context.wake.seqNow),
-      pumped: context.wake.pumped,
-      pumpMs: context.wake.pumpMs,
-      nextRafDelayMs: context.wake.nextRafDelayMs,
-      scrollX: state.scrollX,
-      scrollY: state.scrollY,
-    } satisfies QueryDomResult<"recordScene">;
-  }
-  if (context.partialPlan.unchangedReason === "offscreen") {
-    return {
-      unchanged: true,
-      seq: context.wake.seqNow,
-      pumped: context.wake.pumped,
-      pumpMs: context.wake.pumpMs,
-      nextRafDelayMs: context.wake.nextRafDelayMs,
-      scrollX: state.scrollX,
-      scrollY: state.scrollY,
-    } satisfies QueryDomResult<"recordScene">;
-  }
-  return null;
-}
-
-function renderQueryDomScene(context: QueryDomRecordSceneContext): QueryDomRecordSceneRender {
-  const { paint, rawImages, clientWire, hasClip, clip, documentCrop, omitBg } = context;
-  let scene: Uint8Array | null = null;
-  let emittedPartial = false;
-  let partialClip = context.partialPlan.partialClip;
-  const extraPatches: ScenePatch[] = [];
+  const dpr = typeof queryArgs.dpr === "number" && queryArgs.dpr > 0 ? queryArgs.dpr : 1.0;
+  const frameSeq = typeof queryArgs.frameSeq === "number" ? Math.max(0, Math.floor(queryArgs.frameSeq)) : 1;
+  const ackInputSeq =
+    typeof queryArgs.ackInputSeq === "number" ? Math.max(0, Math.floor(queryArgs.ackInputSeq)) : 0;
+  const prevDlLo =
+    typeof queryArgs.prevDisplayListIdLo === "number" ? queryArgs.prevDisplayListIdLo >>> 0 : 0;
+  const prevDlHi =
+    typeof queryArgs.prevDisplayListIdHi === "number" ? queryArgs.prevDisplayListIdHi >>> 0 : 0;
+  const knownFonts =
+    queryArgs.knownFontIds instanceof Uint8Array ? queryArgs.knownFontIds : new Uint8Array(0);
+  const knownImages =
+    queryArgs.knownImageIds instanceof Uint8Array ? queryArgs.knownImageIds : new Uint8Array(0);
+  let packet: Uint8Array;
   try {
-    const memory = coreWasmMemory;
-    const renderScene = rawImages
-      ? (...args: Parameters<typeof paint.renderSceneRaw>) =>
-          renderSceneRawPooled(paint, memory, ...args)
-      : paint.renderScene.bind(paint);
-    const renderClip = (rawImages ? paint.renderSceneClipRaw : paint.renderSceneClip).bind(paint);
-    if (context.partialPlan.scrollClips.length > 0 && !hasClip) {
-      const scrollPatchSet = renderScrollScenePatches(
-        renderClip,
-        context.partialPlan.scrollClips,
-        state.scrollX,
-        state.scrollY,
-        clientWire,
-      );
-      scene = scrollPatchSet.scene;
-      partialClip = scrollPatchSet.partialClip;
-      extraPatches.push(...scrollPatchSet.patches);
-      emittedPartial = true;
-    } else if (partialClip && !hasClip) {
-      scene = renderClip(
-        partialClip.x,
-        partialClip.y,
-        Math.min(MAX_SCENE_CLIP_DIMENSION_PX, partialClip.w),
-        Math.min(MAX_SCENE_CLIP_DIMENSION_PX, partialClip.h),
-        false,
-        clientWire,
-        false,
-      );
-      emittedPartial = true;
-    } else {
-      scene = clip
-        ? renderClip(
-            Math.floor(clip.x),
-            Math.floor(clip.y),
-            Math.ceil(clip.width),
-            Math.ceil(clip.height),
-            omitBg,
-            clientWire,
-            documentCrop,
-          )
-        : renderScene(state.scrollX, state.scrollY, 0, 0, omitBg, clientWire);
-    }
+    packet = paint.renderBvsFrame(
+      state.scrollX | 0,
+      state.scrollY | 0,
+      dpr,
+      frameSeq >>> 0,
+      Math.floor(frameSeq / 0x1_0000_0000) >>> 0,
+      ackInputSeq >>> 0,
+      Math.floor(ackInputSeq / 0x1_0000_0000) >>> 0,
+      prevDlLo,
+      prevDlHi,
+      knownFonts,
+      knownImages,
+    );
   } catch (e) {
     invalidatePaintDom();
-    reportEngineError("wasm", e, "renderScene threw");
+    reportEngineError("wasm", e, "renderBvsFrame threw");
     return {
-      kind: "response",
-      response: {
-        scene: new Uint8Array(0),
-        seq: getInternalState().mutationSeq | 0,
-        error: errorMessage(e),
-        scrollX: state.scrollX,
-        scrollY: state.scrollY,
-      } satisfies QueryDomResult<"recordScene">,
-    };
+      seq: getInternalState().mutationSeq | 0,
+      error: errorMessage(e),
+      scrollX: state.scrollX,
+      scrollY: state.scrollY,
+    } satisfies QueryDomResult<"recordBvsFrame">;
   }
-  if (!scene || scene.length === 0) {
-    invalidatePaintDom();
-    reportEngineError("wasm", new Error("renderScene returned empty"));
-    return {
-      kind: "response",
-      response: {
-        scene: new Uint8Array(0),
-        seq: getInternalState().mutationSeq | 0,
-        error: "renderScene returned empty",
-        scrollX: state.scrollX,
-        scrollY: state.scrollY,
-      } satisfies QueryDomResult<"recordScene">,
-    };
-  }
-  return { kind: "rendered", scene, emittedPartial, partialClip, extraPatches };
-}
-
-function finishQueryDomRecordScene(
-  context: QueryDomRecordSceneContext,
-  rendered: Extract<QueryDomRecordSceneRender, { kind: "rendered" }>,
-): QueryDomResult<"recordScene"> {
-  const { internalState, paint } = context;
-  const { scene } = rendered;
-  const { inkIds, inkNow, pinnedNow } = context.partialPlan;
-  const { allowPartial, allowScrollShift, scrolled } = context;
-  const outSeq = getInternalState().mutationSeq | 0;
+  const internalState = getInternalState();
+  const outSeq = internalState.mutationSeq | 0;
   internalState.damageNodes.clear();
   internalState.layoutDirtySinceRecord = false;
   internalState.lastRecordSeq = outSeq;
-  for (const id of inkIds) {
-    if (inkRects.size >= MAX_TRACKED_INK_RECTS) break;
-    if (!inkRects.has(id)) inkRects.set(id, []);
-  }
-  for (const id of inkRects.keys()) {
-    const rect = inkNow.get(id) ?? readInkRect(paint, id);
-    if (rect) inkRects.set(id, rect);
-    else inkRects.delete(id);
-  }
-  pinnedAtRecord =
-    allowPartial && allowScrollShift && scrolled
-      ? (pinnedNow ?? readPinnedRects(paint))
-      : undefined;
   state.lastRecordScrollX = state.scrollX;
   state.lastRecordScrollY = state.scrollY;
   state.lastRecordViewportW = state.paintViewportW;
   state.lastRecordViewportH = state.paintViewportH;
   recheckIntersectionObservers("layout");
-  const resourceBatch = inlineQueryDomSceneResources(context, scene);
-  return queryDomRecordSceneResponse(context, rendered, outSeq, resourceBatch);
-}
-
-function inlineQueryDomSceneResources(
-  context: QueryDomRecordSceneContext,
-  scene: Uint8Array,
-): Uint8Array | null {
-  const { queryArgs, paint } = context;
-  let resourceBatch: Uint8Array | null = null;
-  const inlineResources = queryArgs.inlineResources === true;
-  if (inlineResources && typeof paint.renderSceneInlineResources === "function") {
-    try {
-      const inlineResourceBatch = paint.renderSceneInlineResources(
-        scene,
-        resourceHashes(queryArgs.haveImages),
-        resourceHashes(queryArgs.haveFonts),
-      );
-      const INLINE_RESOURCE_CAP = 4 * 1024 * 1024;
-      if (
-        inlineResourceBatch &&
-        inlineResourceBatch.length > 0 &&
-        inlineResourceBatch.length <= INLINE_RESOURCE_CAP
-      ) {
-        resourceBatch = inlineResourceBatch;
-      }
-    } catch {}
-  }
-  return resourceBatch;
-}
-
-function queryDomRecordSceneResponse(
-  context: QueryDomRecordSceneContext,
-  rendered: Extract<QueryDomRecordSceneRender, { kind: "rendered" }>,
-  seq: number,
-  resourceBatch: Uint8Array | null,
-): QueryDomResult<"recordScene"> {
-  const { wake, epochDamageSize, epochLayoutDirty, scrolled, scrollDx, scrollDy, baseSeq } =
-    context;
-  const { scene, emittedPartial, partialClip, extraPatches } = rendered;
-  const { skipReason } = context.partialPlan;
   return {
-    scene,
-    resourceBatch: resourceBatch ?? undefined,
-    seq,
-    idle: armRecordSceneIdleWake(wake.armWake, seq),
-    pumped: wake.pumped,
-    pumpMs: wake.pumpMs,
-    nextRafDelayMs: wake.nextRafDelayMs,
-    partial: emittedPartial,
-    clip: emittedPartial ? partialClip : null,
-    shift: emittedPartial && scrolled ? { x: -scrollDx, y: -scrollDy } : undefined,
-    patches: extraPatches.length > 0 ? extraPatches : undefined,
-    baseSeq: emittedPartial ? baseSeq : -1,
+    packet,
+    seq: outSeq,
+    idle: armRecordSceneIdleWake(armWake, outSeq),
+    pumped,
+    pumpMs,
+    nextRafDelayMs,
     scrollX: state.scrollX,
     scrollY: state.scrollY,
-    damageCount: epochDamageSize,
-    layoutDirty: epochLayoutDirty,
-    skipReason: emittedPartial ? "" : skipReason,
-  } satisfies QueryDomResult<"recordScene">;
+  } satisfies QueryDomResult<"recordBvsFrame">;
+}
+
+function queryDomBvsCursorRegions(): QueryDomResult<"bvsCursorRegions"> {
+  const { paint, fresh: isFreshPaint } = takePaintPrep();
+  if (!paint) return { frame: new Uint8Array(0) };
+  prepareCachedPaint(paint, isFreshPaint);
+  try {
+    return { frame: paint.bvsCursorRegions(state.scrollX, state.scrollY) };
+  } catch (e) {
+    return { error: errorMessage(e) };
+  }
 }
 
 async function queryDomGetFontUrlData(
@@ -7526,31 +7050,6 @@ async function queryDomGetFontUrlData(
   }
 }
 
-function queryDomGetPaintResources(
-  pageState: QueryDomActiveState,
-  queryArgs: Record<string, unknown>,
-): QueryDomResult<"getPaintResources"> {
-  const toU8 = (v: unknown) =>
-    v instanceof Uint8Array ? v : v instanceof ArrayBuffer ? new Uint8Array(v) : new Uint8Array(0);
-  const imageHashes = toU8(queryArgs.imageHashes);
-  const fontDataHashes = toU8(queryArgs.fontDataHashes);
-  let batch: Uint8Array = new Uint8Array(0);
-  try {
-    batch = pageState.dom.renderRbiResources(
-      new Uint8Array(0),
-      new Uint8Array(0),
-      imageHashes,
-      fontDataHashes,
-    );
-  } catch (e) {
-    return {
-      batch,
-      error: errorMessage(e),
-    } satisfies QueryDomResult<"getPaintResources">;
-  }
-  return { batch } satisfies QueryDomResult<"getPaintResources">;
-}
-
 function queryDomHasPendingCriticalResources(
   pageState: QueryDomActiveState,
 ): QueryDomResult<"hasPendingCriticalResources"> {
@@ -7564,126 +7063,6 @@ function queryDomHasPendingCriticalResources(
       error: "unavailable",
     } satisfies QueryDomResult<"hasPendingCriticalResources">;
   }
-}
-
-async function queryDomRecordPdfScenes(
-  queryArgs: Record<string, unknown>,
-): Promise<QueryDomResult<"recordPdfScenes">> {
-  const DEFAULT_PDF_PAPER_WIDTH_CSS_PX = 816;
-  const DEFAULT_PDF_PAPER_HEIGHT_CSS_PX = 1056;
-  const paperWidth = readPdfPaperSize(queryArgs.width, DEFAULT_PDF_PAPER_WIDTH_CSS_PX);
-  const paperHeight = readPdfPaperSize(queryArgs.height, DEFAULT_PDF_PAPER_HEIGHT_CSS_PX);
-
-  let releaseGates: (() => void) | null = null;
-  let source: ReturnType<DomHandle["startPdfSceneStream"]> | null = null;
-  let handedToStream = false;
-
-  try {
-    const gates = await acquirePdfStreamGates();
-    releaseGates = gates;
-
-    const { paint, fresh: isFreshPaint } = takePaintPrep();
-    if (!paint) {
-      return { error: "ensurePaintDom returned null" } satisfies QueryDomResult<"recordPdfScenes">;
-    }
-    prepareCachedPaint(paint, isFreshPaint);
-    if (typeof paint.startPdfSceneStream !== "function") {
-      return {
-        error: "startPdfSceneStream not exported",
-      } satisfies QueryDomResult<"recordPdfScenes">;
-    }
-
-    const sceneSource = paint.startPdfSceneStream(
-      paperWidth,
-      paperHeight,
-      readPdfMargin(queryArgs.marginTop),
-      readPdfMargin(queryArgs.marginRight),
-      readPdfMargin(queryArgs.marginBottom),
-      readPdfMargin(queryArgs.marginLeft),
-    );
-    source = sceneSource;
-    if (!sceneSource || sceneSource.pageCount === 0) {
-      return { error: "empty pdf scene stream" } satisfies QueryDomResult<"recordPdfScenes">;
-    }
-
-    const paintSnapshot = capturePdfPaintSnapshot(paint);
-    const pages = pdfScenePages(
-      sceneSource,
-      () => sceneSource.nextPage(paint),
-      () => assertPdfPaintUnchanged(paintSnapshot),
-      invalidatePaintDom,
-      gates,
-    );
-    handedToStream = true;
-    return { pages, pageCount: sceneSource.pageCount } satisfies QueryDomResult<"recordPdfScenes">;
-  } catch (e) {
-    invalidatePaintDom();
-    return { error: errorMessage(e) } satisfies QueryDomResult<"recordPdfScenes">;
-  } finally {
-    // The stream owns the source and the gates once it starts; otherwise they end here.
-    if (!handedToStream) {
-      try {
-        source?.free();
-      } catch {}
-      releaseGates?.();
-    }
-  }
-}
-
-async function acquirePdfStreamGates(): Promise<() => void> {
-  const releasePageTasks = await pausePageTaskPump();
-  const releaseFrameBitmaps = frameBitmapDeliveryGate.hold();
-  return () => {
-    releaseFrameBitmaps();
-    releasePageTasks();
-  };
-}
-
-type PdfPaintSnapshot = {
-  paint: DomHandle;
-  revision: number;
-  viewportW: number;
-  viewportH: number;
-  media: typeof state.currentMediaType;
-  scrollX: number;
-  scrollY: number;
-};
-
-function capturePdfPaintSnapshot(paint: DomHandle): PdfPaintSnapshot {
-  return {
-    paint,
-    // setInputText calls bumpMutationSeq(), so this covers form-control editor text too.
-    revision: cascadeSeq(),
-    viewportW: state.paintViewportW,
-    viewportH: state.paintViewportH,
-    media: state.currentMediaType,
-    scrollX: state.scrollX,
-    scrollY: state.scrollY,
-  };
-}
-
-// The page stream renders page by page across turns, so the document must not move underneath it.
-function assertPdfPaintUnchanged(snapshot: PdfPaintSnapshot): void {
-  if (
-    state.dom !== snapshot.paint ||
-    state.paintCacheHandle !== snapshot.paint ||
-    cascadeSeq() !== snapshot.revision ||
-    state.paintViewportW !== snapshot.viewportW ||
-    state.paintViewportH !== snapshot.viewportH ||
-    state.currentMediaType !== snapshot.media ||
-    state.scrollX !== snapshot.scrollX ||
-    state.scrollY !== snapshot.scrollY
-  ) {
-    throw new Error("PDF document changed during scene streaming");
-  }
-}
-
-function readPdfPaperSize(value: unknown, fallbackPx: number): number {
-  return typeof value === "number" && value > 0 ? value | 0 : fallbackPx;
-}
-
-function readPdfMargin(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
 }
 
 type QueryDomPaintGeometryMethod = Extract<

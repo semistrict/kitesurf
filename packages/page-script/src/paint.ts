@@ -2,8 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Prepares the live DOM for geometry reads, scrolling, and scene recording.
-// PageScript records scenes but never rasterizes them; PageRenderer pulls and replays them.
+// Prepares the live DOM for geometry reads, scrolling, and native BVS recording.
 
 import {
   demandDeferredFonts,
@@ -14,50 +13,6 @@ import { getInternalState, type FontLoadRequest } from "./internal-state.js";
 import { noteSyncOp } from "./lag-monitor.ts";
 import { state } from "./state.ts";
 import type { DomHandle } from "./types.ts";
-
-const POOLED_SCENE_MIN_BYTES = 256 * 1024;
-const POOLED_SCENE_SLACK_BYTES = 64 * 1024;
-const pooledScenes: (ArrayBuffer | null)[] = [null, null];
-let pooledSceneTurn = 0;
-
-export function renderSceneRawPooled(
-  paint: DomHandle,
-  memory: WebAssembly.Memory | null,
-  ...args: Parameters<DomHandle["renderSceneRaw"]>
-): Uint8Array {
-  const [scrollX, scrollY, overdrawTop, overdrawBottom, omitBackground, clientWire] = args;
-  if (!memory) {
-    return paint.renderSceneRaw(
-      scrollX,
-      scrollY,
-      overdrawTop,
-      overdrawBottom,
-      omitBackground,
-      clientWire,
-    );
-  }
-  const len = paint.renderSceneRawStaged(
-    scrollX,
-    scrollY,
-    overdrawTop,
-    overdrawBottom,
-    omitBackground,
-    clientWire,
-  );
-  const staged = new Uint8Array(memory.buffer, paint.stagedScenePtr(), len);
-  if (len < POOLED_SCENE_MIN_BYTES) return staged.slice();
-  // Two buffers keep the previous RPC scene intact across one interleaved recording.
-  const turn = pooledSceneTurn;
-  pooledSceneTurn ^= 1;
-  let buffer = pooledScenes[turn];
-  if (!buffer || buffer.byteLength < len || buffer.byteLength > len + POOLED_SCENE_SLACK_BYTES) {
-    buffer = new ArrayBuffer(len + POOLED_SCENE_SLACK_BYTES / 2);
-    pooledScenes[turn] = buffer;
-  }
-  const scene = new Uint8Array(buffer, 0, len);
-  scene.set(staged);
-  return scene;
-}
 
 let paintPrepCount = 0;
 

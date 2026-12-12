@@ -20,56 +20,12 @@ import { engineMemoryBreakdown, storageForContextId } from "./target.ts";
 import { changeLocalStorage } from "./storage-copies.ts";
 import { setCdpCookie } from "../cookies.ts";
 import { parseStorageState, storageStateOps } from "../state/storage-state.ts";
-import { sceneStreamCommand } from "./scene-stream.ts";
-import { sceneHostCommand } from "./scene-host.ts";
-import {
-  MAX_MISSING_RESOURCE_LIST_B64_CHARS,
-  MISSING_RESOURCE_LIST_ENTRY_BYTES,
-  MISSING_RESOURCE_LIST_HEADER_BYTES,
-  MISSING_RESOURCE_LIST_KIND_BYTES,
-} from "../rbi-protocol.ts";
-
-function bytesToBase64(bytes: Uint8Array): string {
-  return bytes.toBase64();
-}
-function base64ToBytes(s: string): Uint8Array {
-  return Uint8Array.fromBase64(s);
-}
 
 function firstPageTarget(ctx: DispatchCtx): TargetState | null {
   for (const t of ctx.browser.targets.values()) {
     if (t.type === "page") return t;
   }
   return null;
-}
-
-function splitMissingHashes(missing: Uint8Array): {
-  imageHashes: Uint8Array;
-  fontDataHashes: Uint8Array;
-} {
-  if (missing.byteLength < MISSING_RESOURCE_LIST_HEADER_BYTES) {
-    return { imageHashes: new Uint8Array(0), fontDataHashes: new Uint8Array(0) };
-  }
-  const view = new DataView(missing.buffer, missing.byteOffset, missing.byteLength);
-  const count = view.getUint32(0, true);
-  const images: number[] = [];
-  const fonts: number[] = [];
-  let off = MISSING_RESOURCE_LIST_HEADER_BYTES;
-  for (let i = 0; i < count; i++) {
-    if (off + MISSING_RESOURCE_LIST_ENTRY_BYTES > missing.byteLength) break;
-    const kind = view.getUint8(off);
-    const hashBytes = missing.subarray(
-      off + MISSING_RESOURCE_LIST_KIND_BYTES,
-      off + MISSING_RESOURCE_LIST_ENTRY_BYTES,
-    );
-    if (kind === 2) images.push(...hashBytes);
-    else if (kind === 3) fonts.push(...hashBytes);
-    off += MISSING_RESOURCE_LIST_ENTRY_BYTES;
-  }
-  return {
-    imageHashes: new Uint8Array(images),
-    fontDataHashes: new Uint8Array(fonts),
-  };
 }
 
 function coerceMode(raw: unknown): Protocol.Kitesurf.LayoutMode {
@@ -132,17 +88,9 @@ const PAGE_DIAGNOSTIC_OPS = {
   "Kitesurf.getMemprofDump": "getMemprofDump",
   "Kitesurf.resetMemprof": "resetMemprof",
   "Kitesurf.boaForceCollect": "boaForceCollect",
-  "Kitesurf.getSceneStats": "getSceneStats",
 } as const satisfies Partial<Record<CdpRequest["method"], QueryDomMethod>>;
 
 const kitesurfMethods = {
-  "Kitesurf.getSceneHostManifest": (ctx, req) =>
-    sceneHostCommand(ctx.env.FONT_ASSETS, req, ctx.browser),
-  "Kitesurf.readSceneHost": (ctx, req) => sceneHostCommand(ctx.env.FONT_ASSETS, req, ctx.browser),
-  "Kitesurf.startSceneStream": (ctx, req) => sceneStreamCommand(ctx, req),
-  "Kitesurf.stopSceneStream": (ctx, req) => sceneStreamCommand(ctx, req),
-  "Kitesurf.sceneFrameAck": (ctx, req) => sceneStreamCommand(ctx, req),
-  "Kitesurf.getSceneResources": (ctx, req) => sceneStreamCommand(ctx, req),
   "Kitesurf.getSessionInfo": (ctx, req) => {
     const meta = ctx.analytics.meta;
     return cdpResult(req, {
@@ -219,17 +167,15 @@ const kitesurfMethods = {
   },
 
   "Kitesurf.getRendererInfo": (ctx, req) => {
-    const m = ctx.browser.rendererManager;
-    const memory = m ? m.memoryStats() : null;
     return cdpResult(req, {
-      enabled: true,
-      active: !!m,
-      framesRendered: m ? m.framesRendered : 0,
-      partialFramesRendered: m ? m.partialFramesRendered : 0,
-      relaunchCount: m ? m.relaunchCount : 0,
-      rendererWasmBytes: memory ? memory.bytes : null,
-      rendererWasmDeltaBytes: memory ? memory.deltaBytes : null,
-      initialRes: m ? m.initialResString() : null,
+      enabled: false,
+      active: false,
+      framesRendered: 0,
+      partialFramesRendered: 0,
+      relaunchCount: 0,
+      rendererWasmBytes: null,
+      rendererWasmDeltaBytes: null,
+      initialRes: null,
       partialRaster: !ctx.browser.skipPartialRaster,
     });
   },
@@ -240,10 +186,8 @@ const kitesurfMethods = {
     return cdpResult(req, { enabled });
   },
 
-  "Kitesurf.disposeRenderer": (ctx, req) => {
-    const m = ctx.browser.rendererManager;
-    if (m) m.dispose("Kitesurf.disposeRenderer");
-    return cdpResult(req, { disposed: !!m });
+  "Kitesurf.disposeRenderer": (_ctx, req) => {
+    return cdpResult(req, { disposed: false });
   },
 
   "Kitesurf.getNavigatePhases": (ctx, req) => {
@@ -429,11 +373,10 @@ const kitesurfMethods = {
         pageScriptDeltaBytes += stats.wasmDeltaBytes + stats.frameWasmDeltaBytes;
       }
       const engine = engineMemoryBreakdown(ctx.browser);
-      const rendererMem = ctx.browser.rendererManager?.memoryStats() ?? null;
       const renderer = {
-        wasmBytes: rendererMem?.bytes ?? 0,
-        wasmInitialBytes: rendererMem?.initialBytes ?? 0,
-        wasmDeltaBytes: rendererMem?.deltaBytes ?? 0,
+        wasmBytes: 0,
+        wasmInitialBytes: 0,
+        wasmDeltaBytes: 0,
       };
       return cdpResult(req, {
         byTarget,
@@ -504,53 +447,6 @@ const kitesurfMethods = {
     return cdpResult(req, { ok: true });
   },
 
-  "Kitesurf.recordScene": async (ctx, req) => {
-    const params = req.params ?? {};
-    const targetId = targetIdOf(params);
-    const target = targetId ? ctx.browser.targets.get(targetId) : firstPageTarget(ctx);
-    if (!target || target.type !== "page") {
-      return cdpResult(req, { error: "no page target" });
-    }
-    if (!target.pageScript) {
-      return cdpResult(req, { error: "no PageScript" });
-    }
-    const args = {
-      producer: params.producer,
-      sinceSeq: params.sinceSeq,
-      omitBackground: params.omitBackground,
-      clip: params.clip,
-      allowPartial: params.allowPartial,
-      allowScrollShift: params.allowScrollShift,
-      baseSeq: params.baseSeq,
-      inlineResources: params.inlineResources,
-      pumpRaf: params.pumpRaf,
-      frameIntervalMs: params.frameIntervalMs,
-    };
-    try {
-      const r = await stubQueryDom(target.pageScript, "recordScene", args);
-      return cdpResult(req, {
-        sceneB64: r.scene && r.scene.length > 0 ? bytesToBase64(r.scene) : "",
-        resourceBatchB64:
-          r.resourceBatch && r.resourceBatch.length > 0 ? bytesToBase64(r.resourceBatch) : "",
-        unchanged: !!r.unchanged,
-        seq: r.seq ?? 0,
-        partial: !!r.partial,
-        clip: r.clip ?? null,
-        baseSeq: r.baseSeq ?? -1,
-        scrollX: r.scrollX ?? 0,
-        scrollY: r.scrollY ?? 0,
-        error: r.error,
-        damageCount: r.damageCount ?? 0,
-        layoutDirty: !!r.layoutDirty,
-        skipReason: r.skipReason ?? "",
-      });
-    } catch (err) {
-      return cdpResult(req, {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  },
-
   "Kitesurf.getScreencastStatus": (ctx, req) => {
     const targetId = targetIdOf(req.params);
     const target = targetId ? ctx.browser.targets.get(targetId) : firstPageTarget(ctx);
@@ -581,43 +477,10 @@ const kitesurfMethods = {
     return cdpResult(req, { connectionId: ctx.connectionId });
   },
 
-  "Kitesurf.getRbiResources": async (ctx, req) => {
-    const targetId = targetIdOf(req.params);
-    const target = targetId ? ctx.browser.targets.get(targetId) : firstPageTarget(ctx);
-    if (!target || target.type !== "page") {
-      return cdpResult(req, { error: "no page target" });
-    }
-    if (!target.pageScript) {
-      return cdpResult(req, { error: "no PageScript" });
-    }
-    const missingB64Param = req.params?.missingB64;
-    const missingB64 = typeof missingB64Param === "string" ? missingB64Param : "";
-    if (missingB64.length > MAX_MISSING_RESOURCE_LIST_B64_CHARS) {
-      return cdpResult(req, { error: "missing list too large" });
-    }
-    const missing = base64ToBytes(missingB64);
-    const { imageHashes, fontDataHashes } = splitMissingHashes(missing);
-    try {
-      const r = await stubQueryDom(target.pageScript, "getPaintResources", {
-        imageHashes,
-        fontDataHashes,
-      });
-      return cdpResult(req, {
-        batchB64: r.batch && r.batch.length > 0 ? bytesToBase64(r.batch) : "",
-        error: r.error,
-      });
-    } catch (err) {
-      return cdpResult(req, {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  },
-
   "Kitesurf.getFontFaces": (ctx, req) => pageDiagnostic(ctx, req.params, "getFontFaces"),
   "Kitesurf.getMemprofDump": (ctx, req) => pageDiagnostic(ctx, req.params, "getMemprofDump"),
   "Kitesurf.resetMemprof": (ctx, req) => pageDiagnostic(ctx, req.params, "resetMemprof"),
   "Kitesurf.boaForceCollect": (ctx, req) => pageDiagnostic(ctx, req.params, "boaForceCollect"),
-  "Kitesurf.getSceneStats": (ctx, req) => pageDiagnostic(ctx, req.params, "getSceneStats"),
 } satisfies Required<Pick<CdpDomainMethods<"Kitesurf">, keyof ProtocolMapping.KitesurfCommands>>;
 
 // Every Kitesurf method protocol-extensions.ts declares has a handler. The host extension answers

@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Loads each page, renderer and dedicated worker isolate from a loopback request that ends when
+// Loads each page and dedicated worker isolate from a loopback request that ends when
 // the isolate is retired.
 
 import { RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
@@ -14,7 +14,6 @@ import type {
   PageScriptWireParams,
   WireMeta,
 } from "@kitesurf/jsrpc-types/page-script";
-import type { QueryDomArgs, QueryDomResult } from "@kitesurf/jsrpc-types/query-dom";
 import type {
   DedicatedWorkerEntrypointStub,
   OpenWorkerSessionInit,
@@ -22,33 +21,15 @@ import type {
   WorkerStartParams,
   WorkerStartReply,
 } from "@kitesurf/jsrpc-types/dedicated-worker";
-import type {
-  FetchAsset,
-  FetchFont,
-  FetchImage,
-  PageRendererEntrypoint,
-  RenderFrameOpts,
-  RenderFrameReply,
-  RenderPdfOpts,
-  RenderPdfReply,
-  RenderPort,
-  RenderPortStub,
-} from "@kitesurf/jsrpc-types/page-renderer";
 import { releaseNavigateSource } from "@kitesurf/page-script/source-scan";
 import type { RpcSessionCallable, RpcSessionEntrypoint } from "./page-script-rpc-session.ts";
 import { addStaticPageModules } from "./page-script.ts";
-import { addStaticRendererModules } from "./page-renderer.ts";
 
 /** One page isolate: per-navigation modules only, since the host adds the shared ones. */
 export interface PageIsolateSpec {
   code: WorkerLoaderWorkerCode;
   entrypoint: string;
   props: Record<string, unknown>;
-}
-
-/** One renderer isolate spec passed through PageIsolateHost so disposal frees its IoContext. */
-export interface RendererIsolateSpec {
-  code: WorkerLoaderWorkerCode;
 }
 
 export interface WorkerIsolateSpec {
@@ -61,25 +42,6 @@ export type WorkerSessionCallable = RetainedWorkerSession & Disposable;
 export interface WorkerIsolateCallable {
   openSession(init: OpenWorkerSessionInit): Promise<WorkerSessionCallable>;
   killIsolate(reason?: string): Promise<unknown>;
-  [Symbol.dispose]?: () => void;
-}
-
-export interface RendererIsolateCallable {
-  renderFrame(
-    port: RenderPort,
-    opts: RenderFrameOpts,
-    fetchAsset: FetchAsset,
-    fetchImage?: FetchImage,
-    fetchFont?: FetchFont,
-  ): Promise<RenderFrameReply>;
-  renderPdf(
-    port: RenderPort,
-    opts: RenderPdfOpts,
-    fetchAsset: FetchAsset,
-    fetchImage?: FetchImage,
-    fetchFont?: FetchFont,
-  ): Promise<RenderPdfReply>;
-  killIsolate?(reason?: string): Promise<unknown>;
   [Symbol.dispose]?: () => void;
 }
 
@@ -108,15 +70,12 @@ export function dropStashedPageModules(id: string): void {
 
 // What a caller sees of the loopback export. Rpc.Provider loses generic call/reply correlation
 // and annotates cloneable replies with Disposable, so this states the wire contract the engine
-// relies on; PageIsolateHandle, RendererIsolateHandle and WorkerIsolateHandle serve it at runtime.
+// relies on; PageIsolateHandle and WorkerIsolateHandle serve it at runtime.
 export type PageIsolateHostExport = {
   open(
     spec: PageIsolateSpec,
     modulesId?: string,
   ): Promise<RpcSessionEntrypoint> & RpcSessionEntrypoint;
-  openRenderer(
-    spec: RendererIsolateSpec,
-  ): Promise<RendererIsolateCallable> & RendererIsolateCallable;
   openWorker(
     spec: WorkerIsolateSpec,
   ): Promise<WorkerIsolateCallable & Disposable> & WorkerIsolateCallable;
@@ -144,14 +103,6 @@ export class PageIsolateHost extends WorkerEntrypoint<{ LOADER: WorkerLoader }> 
     // Runtime replies remain PageScriptReply data.
     // Verified by: packages/engine/test/e2e/demos/page-script-demo.e2e.test.ts.
     return new PageIsolateHandle(loaded as RpcSessionEntrypoint);
-  }
-
-  openRenderer(spec: RendererIsolateSpec): RendererIsolateHandle {
-    addStaticRendererModules(spec.code.modules);
-    const loaded = this.env.LOADER.load(spec.code).getEntrypoint<PageRendererEntrypoint>(
-      "PageRenderer",
-    );
-    return new RendererIsolateHandle(loaded);
   }
 
   openWorker(spec: WorkerIsolateSpec): WorkerIsolateHandle {
@@ -290,9 +241,7 @@ function liveChild<T>(child: T | null, what: string): T {
 }
 
 // What PageSessionHandle serves; the engine receives a stub of it as an RpcSessionCallable.
-type HostSession = Pick<RpcSessionCallable, "call" | "close"> & {
-  makeRenderPort(): Promise<RenderPort>;
-};
+type HostSession = Pick<RpcSessionCallable, "call" | "close">;
 
 // Host-side view of the child's retained session; see PageIsolateHandle for why the engine does
 // not get the child's stub itself.
@@ -339,65 +288,6 @@ export class PageSessionHandle extends RpcTarget implements HostSession {
     return this.calls.forward(() => liveChild(this.child, "PageScript session").close());
   }
 
-  makeRenderPort(): Promise<PageRenderPortHandle> {
-    const calls = this.calls;
-    return calls
-      .forward(() => liveChild(this.child, "PageScript session").makeRenderPort())
-      .then((port) => new PageRenderPortHandle(calls, port));
-  }
-
-  [Symbol.dispose](): void {
-    this.release();
-  }
-}
-
-// Host-side view of the child's render port, which the renderer pulls scenes through.
-export class PageRenderPortHandle extends RpcTarget implements RenderPort {
-  private calls: ChildCalls;
-  private child: RenderPortStub | null;
-  private release: () => void;
-
-  constructor(calls: ChildCalls, child: RenderPortStub) {
-    super();
-    this.calls = calls;
-    this.child = child;
-    this.release = () => {
-      const owned = this.child;
-      this.child = null;
-      calls.forget(this.release);
-      disposeRpcValue(owned);
-    };
-    calls.adopt(child, this.release);
-  }
-
-  recordScene(args: QueryDomArgs<"recordScene">): Promise<QueryDomResult<"recordScene">> {
-    return this.calls
-      .forward(() => liveChild(this.child, "PageScript render port").recordScene(args))
-      .then(asDataReply);
-  }
-
-  getPaintResources(
-    args: QueryDomArgs<"getPaintResources">,
-  ): Promise<QueryDomResult<"getPaintResources">> {
-    return this.calls
-      .forward(() => liveChild(this.child, "PageScript render port").getPaintResources(args))
-      .then(asDataReply);
-  }
-
-  getFontUrlData(args: QueryDomArgs<"getFontUrlData">): Promise<QueryDomResult<"getFontUrlData">> {
-    return this.calls
-      .forward(() => liveChild(this.child, "PageScript render port").getFontUrlData(args))
-      .then(asDataReply);
-  }
-
-  recordPdfScenes(
-    args: QueryDomArgs<"recordPdfScenes">,
-  ): Promise<QueryDomResult<"recordPdfScenes">> {
-    return this.calls
-      .forward(() => liveChild(this.child, "PageScript render port").recordPdfScenes(args))
-      .then(asDataReply);
-  }
-
   [Symbol.dispose](): void {
     this.release();
   }
@@ -436,55 +326,6 @@ function disposeRpcValue(value: unknown): void {
     try {
       Reflect.apply(dispose, value, []);
     } catch {}
-  }
-}
-
-// Forwards render calls to a hosted PageRenderer isolate; disposing this handle ends the loopback
-// request and releases the renderer's wasm linear memory and V8 heap.
-export class RendererIsolateHandle extends RpcTarget {
-  private entrypoint: Fetcher<PageRendererEntrypoint>;
-
-  constructor(entrypoint: Fetcher<PageRendererEntrypoint>) {
-    super();
-    this.entrypoint = entrypoint;
-  }
-
-  async renderFrame(
-    port: RenderPort,
-    opts: RenderFrameOpts,
-    fetchAsset: FetchAsset,
-    fetchImage?: FetchImage,
-    fetchFont?: FetchFont,
-  ): Promise<RenderFrameReply> {
-    try {
-      return await this.entrypoint.renderFrame(port, opts, fetchAsset, fetchImage, fetchFont);
-    } finally {
-      disposeRpcValue(port);
-      disposeRpcValue(fetchAsset);
-      disposeRpcValue(fetchImage);
-      disposeRpcValue(fetchFont);
-    }
-  }
-
-  async renderPdf(
-    port: RenderPort,
-    opts: RenderPdfOpts,
-    fetchAsset: FetchAsset,
-    fetchImage?: FetchImage,
-    fetchFont?: FetchFont,
-  ): Promise<RenderPdfReply> {
-    try {
-      return await this.entrypoint.renderPdf(port, opts, fetchAsset, fetchImage, fetchFont);
-    } finally {
-      disposeRpcValue(port);
-      disposeRpcValue(fetchAsset);
-      disposeRpcValue(fetchImage);
-      disposeRpcValue(fetchFont);
-    }
-  }
-
-  killIsolate(reason?: string): Promise<void> {
-    return settleKill(() => this.entrypoint.killIsolate(reason));
   }
 }
 

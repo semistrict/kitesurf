@@ -31,7 +31,6 @@ const CRATES = [
   { name: "blitz-html", version: "0.3.0-beta.5" },
   { name: "blitz-traits", version: "0.3.0-beta.5" },
   { name: "anyrender", version: "0.15.1" },
-  { name: "anyrender_vello_cpu", version: "0.19.0" },
   { name: "taffy", version: "0.16.0" },
   { name: "stylo_taffy", version: "0.3.0-beta.5" },
   { name: "stylo", version: "0.24.0" },
@@ -42,10 +41,6 @@ const CRATES = [
   { name: "boa_engine", version: "0.22.0" },
   { name: "boa_parser", version: "0.22.0" },
   { name: "usvg", version: "0.50.0" },
-  { name: "vello_common", version: "0.4.0" },
-  { name: "vello_cpu", version: "0.4.0" },
-  { name: "ratatui-image", version: "8.1.1" },
-  { name: "jpeg-encoder", version: "0.7.0" },
 ];
 
 // Keep generated nested-repo commits independent of user/global Git configuration.

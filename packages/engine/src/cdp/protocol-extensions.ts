@@ -90,69 +90,6 @@ declare module "devtools-protocol" {
         byTarget: Record<Target.TargetID, T | null>;
       }
 
-      interface SceneRect {
-        x: number;
-        y: number;
-        w: number;
-        h: number;
-      }
-
-      interface StartSceneStreamRequest extends TargetScopedRequest {
-        width: integer;
-        height: integer;
-        fps?: integer;
-        text?: boolean;
-        terminal?: boolean;
-        cellW?: number;
-        cellH?: number;
-        allowPartial?: boolean;
-      }
-
-      interface StartSceneStreamResponse {
-        /** How often the stream sends a frame when nothing changed; a client checks it. */
-        heartbeatMs: integer;
-      }
-
-      interface SceneFrameAckRequest extends TargetScopedRequest {
-        seq: integer;
-        painted?: boolean;
-      }
-
-      interface GetSceneResourcesRequest extends TargetScopedRequest {
-        missingB64: string;
-      }
-
-      interface GetSceneResourcesResponse {
-        batchB64: string;
-      }
-
-      interface SceneHostManifest {
-        abi: integer;
-        wireVersion: integer;
-        wasm: "scene_host.wasm";
-        sha256: string;
-        bytes: integer;
-        retainedFrames?: boolean;
-      }
-
-      interface ReadSceneHostRequest {
-        sha256: string;
-        offset: integer;
-        /** Raw bytes, between 1 and 4194304. The last chunk may be shorter. */
-        length: integer;
-      }
-
-      interface ReadSceneHostResponse {
-        sha256: string;
-        offset: integer;
-        totalBytes: integer;
-        dataB64: string;
-      }
-
-      interface SceneFrameEvent {
-        data: string;
-      }
-
       interface GetSessionInfoResponse {
         sessionId: string;
         entrypoint: string;
@@ -348,49 +285,6 @@ declare module "devtools-protocol" {
 
       type SetOutboundFiltersResponse = { ok: true } | { ok: false; error: string };
 
-      interface RecordSceneRequest extends TargetScopedRequest {
-        producer?: "client" | "replay";
-        sinceSeq?: integer;
-        omitBackground?: boolean;
-        inlineResources?: boolean;
-        clip?: {
-          x: number;
-          y: number;
-          width: number;
-          height: number;
-          scale?: number;
-        };
-        allowPartial?: boolean;
-        allowScrollShift?: boolean;
-        baseSeq?: integer;
-        pumpRaf?: boolean;
-        frameIntervalMs?: number;
-      }
-
-      interface RecordedScene {
-        sceneB64: string;
-        resourceBatchB64: string;
-        seq: integer;
-        unchanged: boolean;
-        partial: boolean;
-        clip: SceneRect | null;
-        baseSeq: integer;
-        scrollX: number;
-        scrollY: number;
-        damageCount: integer;
-        layoutDirty: boolean;
-        skipReason: string;
-        error?: string;
-      }
-
-      type RecordSceneResponse = RecordedScene | { error: string };
-
-      interface GetRbiResourcesRequest extends TargetScopedRequest {
-        missingB64?: string;
-      }
-
-      type GetRbiResourcesResponse = { batchB64: string; error?: string } | { error: string };
-
       interface GetScreencastStatusResponse {
         active?: boolean;
         framesDropped?: integer;
@@ -420,39 +314,11 @@ declare module "devtools-protocol" {
 
 declare module "devtools-protocol/types/protocol-mapping" {
   namespace ProtocolMapping {
-    interface Events {
-      "Kitesurf.sceneFrame": [Protocol.Kitesurf.SceneFrameEvent];
-    }
-
     // Commands an embedder declares for its command extension join Commands as well, so
     // kitesurf.ts requires a handler only for the ones named here.
     interface Commands extends KitesurfCommands {}
 
     interface KitesurfCommands {
-      "Kitesurf.startSceneStream": {
-        paramsType: [Protocol.Kitesurf.StartSceneStreamRequest];
-        returnType: Protocol.Kitesurf.StartSceneStreamResponse;
-      };
-      "Kitesurf.stopSceneStream": {
-        paramsType: [Protocol.Kitesurf.TargetScopedRequest?];
-        returnType: void;
-      };
-      "Kitesurf.sceneFrameAck": {
-        paramsType: [Protocol.Kitesurf.SceneFrameAckRequest];
-        returnType: void;
-      };
-      "Kitesurf.getSceneResources": {
-        paramsType: [Protocol.Kitesurf.GetSceneResourcesRequest];
-        returnType: Protocol.Kitesurf.GetSceneResourcesResponse;
-      };
-      "Kitesurf.getSceneHostManifest": {
-        paramsType: [];
-        returnType: Protocol.Kitesurf.SceneHostManifest;
-      };
-      "Kitesurf.readSceneHost": {
-        paramsType: [Protocol.Kitesurf.ReadSceneHostRequest];
-        returnType: Protocol.Kitesurf.ReadSceneHostResponse;
-      };
       "Kitesurf.getSessionInfo": {
         paramsType: [];
         returnType: Protocol.Kitesurf.GetSessionInfoResponse;
@@ -513,10 +379,6 @@ declare module "devtools-protocol/types/protocol-mapping" {
         paramsType: [Protocol.Kitesurf.SetOutboundFiltersRequest?];
         returnType: Protocol.Kitesurf.SetOutboundFiltersResponse;
       };
-      "Kitesurf.recordScene": {
-        paramsType: [Protocol.Kitesurf.RecordSceneRequest?];
-        returnType: Protocol.Kitesurf.RecordSceneResponse;
-      };
       "Kitesurf.getScreencastStatus": {
         paramsType: [Protocol.Kitesurf.TargetScopedRequest?];
         returnType: Protocol.Kitesurf.GetScreencastStatusResponse;
@@ -524,10 +386,6 @@ declare module "devtools-protocol/types/protocol-mapping" {
       "Kitesurf.getConnectionInfo": {
         paramsType: [];
         returnType: Protocol.Kitesurf.GetConnectionInfoResponse;
-      };
-      "Kitesurf.getRbiResources": {
-        paramsType: [Protocol.Kitesurf.GetRbiResourcesRequest?];
-        returnType: Protocol.Kitesurf.GetRbiResourcesResponse;
       };
       "Kitesurf.getFontFaces": {
         paramsType: [Protocol.Kitesurf.TargetScopedRequest?];
@@ -542,10 +400,6 @@ declare module "devtools-protocol/types/protocol-mapping" {
         returnType: Protocol.Kitesurf.PageDiagnosticResponse<Protocol.Kitesurf.OpaqueDiagnostic>;
       };
       "Kitesurf.resetMemprof": {
-        paramsType: [Protocol.Kitesurf.TargetScopedRequest?];
-        returnType: Protocol.Kitesurf.PageDiagnosticResponse<Protocol.Kitesurf.OpaqueDiagnostic>;
-      };
-      "Kitesurf.getSceneStats": {
         paramsType: [Protocol.Kitesurf.TargetScopedRequest?];
         returnType: Protocol.Kitesurf.PageDiagnosticResponse<Protocol.Kitesurf.OpaqueDiagnostic>;
       };

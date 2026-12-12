@@ -2,9 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Scene rendering, paint damage tracking, ink rects, and the RBI image cache.
+//! Native BVS v1 scene recording, paint damage tracking, and cursor regions.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::panic;
 use std::sync::Arc;
 
@@ -14,28 +14,19 @@ use kurbo::Affine;
 use peniko::Fill;
 use wasm_bindgen::prelude::*;
 
-use crate::{DomHandle, LayoutMode};
 use crate::layout::geometry::{bounding_rect_for_node, composed_transform_for_node, doc_position};
-use crate::layout::scroll::overflow_clips;
-use crate::paint::scene_record::{RecordingScene, IMAGE_FORMAT_ENGINE_REF};
+use crate::layout::scroll::{overflow_clips, root_scroll_excess};
+use crate::paint::bvs_codec::{
+    encode_cursor_regions, encode_define_display_list, encode_scene_frame, BvsBlendMode,
+    BvsCursorRegion, BvsLayerQuad, BvsRect, BvsScrollInput, BvsScrollNode, BvsWriter,
+    IDENTITY_MATRIX,
+};
+use crate::paint::bvs_scene::BvsScene;
+use crate::{DomHandle, LayoutMode};
 
-// Mirrors blitz-dom's private DAMAGE_SUMMARY_CAP: past it a list reads as overflow,
-// which the screencast's partial-frame gate already turns into a full frame.
 const SCREENCAST_DAMAGE_CAP: usize = 64;
-// Enough to tell a page that reacted to an input from one that did not; past it the
-// read reports overflow, which callers treat as "changed".
 const MARKED_DAMAGE_CAP: usize = 256;
 
-#[derive(Clone, Copy)]
-struct SceneClip {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-}
-
-// blitz keeps one damage summary and taking it drains it, so a second reader would
-// starve the screencast; a marked read hands what it took on to the next screencast take.
 #[derive(Default)]
 pub(crate) struct DamageFanout {
     owed: Option<blitz_dom::DamageSummary>,
@@ -94,67 +85,7 @@ impl DamageFanout {
     }
 }
 
-pub(crate) fn cache_recorded_resources(
-    scene: &mut RecordingScene,
-    fonts: &mut HashMap<u64, (peniko::Blob<u8>, u32)>,
-    images: &mut HashMap<u64, crate::paint::scene_record::ImageInfo>,
-) {
-    for (key, blob, index) in scene.drain_font_bytes() {
-        fonts.entry(key).or_insert((blob, index));
-    }
-    let needed = scene.drain_image_needed();
-    for (hash, info) in scene.drain_rbi_images() {
-        images.entry(hash).or_insert(info);
-    }
-    for (hash, width, height) in needed {
-        if let Some(info) = images.get_mut(&hash) {
-            info.needed_w = info.needed_w.max(width);
-            info.needed_h = info.needed_h.max(height);
-        }
-    }
-}
-
-pub(crate) const RBI_ENCODED_IMAGE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
-
-pub(crate) const RBI_IMAGE_KEEP_RECORDS: u64 = 8;
-
-#[derive(Default)]
-pub(crate) struct RbiImageRecency {
-    record: u64,
-    last_seen: HashMap<u64, u64>,
-}
-
-impl RbiImageRecency {
-    pub(crate) fn note(&mut self, hashes: impl IntoIterator<Item = u64>) {
-        self.record += 1;
-        for h in hashes {
-            self.last_seen.insert(h, self.record);
-        }
-    }
-
-    fn evict_stale(
-        &mut self,
-        cache: &mut HashMap<u64, crate::paint::scene_record::ImageInfo>,
-        scene: &RecordingScene,
-    ) {
-        self.note(scene.image_hashes());
-        self.last_seen.retain(|h, _| cache.contains_key(h));
-        let encoded: usize = cache
-            .values()
-            .filter(|i| i.format == 1)
-            .map(|i| i.wire_bytes.data().len())
-            .sum();
-        if encoded <= RBI_ENCODED_IMAGE_BUDGET_BYTES {
-            return;
-        }
-        let oldest_kept = self.record.saturating_sub(RBI_IMAGE_KEEP_RECORDS - 1);
-        let last_seen = &self.last_seen;
-        cache.retain(|h, i| i.format != 1 || last_seen.get(h).is_some_and(|&r| r >= oldest_kept));
-        self.last_seen.retain(|h, _| cache.contains_key(h));
-    }
-}
-
-fn unpack_u64_set(bytes: &[u8]) -> std::collections::HashSet<u64> {
+fn unpack_u64_set(bytes: &[u8]) -> HashSet<u64> {
     bytes
         .as_chunks::<8>()
         .0
@@ -216,7 +147,6 @@ fn paint_outset(doc: &HtmlDocument, node_id: NodeId) -> Option<f64> {
             let width = outline.outline_width.0.to_f64_px();
             let offset = match outline.outline_offset {
                 ::style::values::computed::BorderSideOffset::Length(offset) => offset.to_f64_px(),
-                // `inset` draws the outline inside the border box.
                 ::style::values::computed::BorderSideOffset::Inset => 0.0,
             };
             own = own.max(width + offset);
@@ -249,7 +179,6 @@ fn ink_bounds(doc: &HtmlDocument, node_id: NodeId) -> Option<kurbo::Rect> {
         layout.size.width as f64 * scale,
         layout.size.height as f64 * scale,
     );
-    // Physical in both directions, relative to the inner border edge.
     let o = layout.scrollable_overflow_rect.rect();
     let b = layout.border;
     let content = kurbo::Rect::new(
@@ -284,139 +213,104 @@ fn ink_bounds(doc: &HtmlDocument, node_id: NodeId) -> Option<kurbo::Rect> {
     (r.width() > 0.0 && r.height() > 0.0).then(|| r.scale_from_origin(1.0 / scale))
 }
 
+/// Font source tags in the `renderBvsFrame` binary packet.
+pub const BVS_FONT_SRC_ASSET: u8 = 0;
+pub const BVS_FONT_SRC_ENGINE_KEY: u8 = 1;
+pub const BVS_FONT_SRC_URL: u8 = 2;
+pub const BVS_FONT_SRC_INLINE: u8 = 3;
+
+/// Image source tags in the `renderBvsFrame` binary packet.
+pub const BVS_IMAGE_SRC_ENGINE_KEY: u8 = 0;
+pub const BVS_IMAGE_SRC_INLINE: u8 = 1;
+
 #[wasm_bindgen]
 impl DomHandle {
-    #[wasm_bindgen(js_name = "renderSceneClip")]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "wasm-bindgen exports take the clip and its flags as flat scalars."
-    )]
-    pub fn render_scene_clip(
+    /// Record the current document directly into BVS v1 frames (`DefineDisplayList`
+    /// + `SceneFrame`) and list any fonts/images not already in `known_*_ids`.
+    ///
+    /// Binary response format (all little-endian):
+    /// - `display_list_id: u64`
+    /// - `content_w: f32, content_h: f32, scroll_x: f32, scroll_y: f32`
+    /// - `op_count: u32`
+    /// - `display_list_frame_len: u32`, `[u8; display_list_frame_len]` (0 if unchanged)
+    /// - `scene_frame_len: u32`, `[u8; scene_frame_len]`
+    /// - `new_fonts_count: u32`, repeated:
+    ///   `font_id: u64, ttc_index: u32, axes_count: u16, (tag: u32, value: f32)*, src_kind: u8, src_len: u32, src_bytes`
+    /// - `new_images_count: u32`, repeated:
+    ///   `image_id: u64, encoding: u8, width: u32, height: u32, src_kind: u8, src_len: u32, src_bytes`
+    #[wasm_bindgen(js_name = "renderBvsFrame")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_bvs_frame(
         &self,
-        clip_x: i32,
-        clip_y: i32,
-        clip_w: u32,
-        clip_h: u32,
-        omit_background: bool,
-        client_wire: bool,
-        document_crop: bool,
-    ) -> Vec<u8> {
-        self.render_scene_clip_inner(
-            SceneClip {
-                x: clip_x,
-                y: clip_y,
-                width: clip_w,
-                height: clip_h,
-            },
-            omit_background,
-            client_wire,
-            false,
-            document_crop,
-        )
-    }
-
-    #[wasm_bindgen(js_name = "renderSceneClipRaw")]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "wasm-bindgen exports take the clip and its flags as flat scalars."
-    )]
-    pub fn render_scene_clip_raw(
-        &self,
-        clip_x: i32,
-        clip_y: i32,
-        clip_w: u32,
-        clip_h: u32,
-        omit_background: bool,
-        client_wire: bool,
-        document_crop: bool,
-    ) -> Vec<u8> {
-        self.render_scene_clip_inner(
-            SceneClip {
-                x: clip_x,
-                y: clip_y,
-                width: clip_w,
-                height: clip_h,
-            },
-            omit_background,
-            client_wire,
-            true,
-            document_crop,
-        )
-    }
-
-    fn render_scene_clip_inner(
-        &self,
-        clip: SceneClip,
-        omit_background: bool,
-        client_wire: bool,
-        raw_images: bool,
-        document_crop: bool,
+        scroll_x: i32,
+        scroll_y: i32,
+        dpr: f32,
+        frame_seq_lo: u32,
+        frame_seq_hi: u32,
+        ack_seq_lo: u32,
+        ack_seq_hi: u32,
+        prev_dl_lo: u32,
+        prev_dl_hi: u32,
+        known_font_ids: &[u8],
+        known_image_ids: &[u8],
     ) -> Vec<u8> {
         use anyrender::PaintScene as _;
-        let SceneClip {
-            x: clip_x,
-            y: clip_y,
-            width: clip_w,
-            height: clip_h,
-        } = clip;
+
         if self.layout_mode.get() == LayoutMode::Off {
             return Vec::new();
         }
-        if clip_w == 0 || clip_h == 0 {
-            return Vec::new();
-        }
         self.resolve_until_images_settle();
+
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return Vec::new(),
         };
-        // Raster coordinates are u16.
-        const MAX_CLIP_DIM: u32 = u16::MAX as u32;
-        let overhang_x = (-clip_x).max(0) as u32;
-        let overhang_y = (-clip_y).max(0) as u32;
-        let sx = clip_x.max(0) as u32;
-        let sy = clip_y.max(0) as u32;
-        let w = clip_w.saturating_sub(overhang_x).min(MAX_CLIP_DIM);
-        let h = clip_h.saturating_sub(overhang_y).min(MAX_CLIP_DIM);
+        let viewport = doc.viewport();
+        let (w, h) = viewport.window_size;
         if w == 0 || h == 0 {
             return Vec::new();
         }
-        let mut cache_ref = match self.rbi_glyph_cache.try_borrow_mut() {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
-        };
-        let mut fonts_ref = match self.rbi_font_bytes.try_borrow_mut() {
-            Ok(f) => f,
-            Err(_) => return Vec::new(),
-        };
-        let mut images_ref = match self.rbi_image_cache.try_borrow_mut() {
-            Ok(i) => i,
-            Err(_) => return Vec::new(),
-        };
+
+        let scale = viewport.scale_f64();
+        let (excess_w, excess_h) = root_scroll_excess(&doc, scale);
+        let content_w = (w as f32 + excess_w.max(0.0)).max(w as f32);
+        let content_h = (h as f32 + excess_h.max(0.0)).max(h as f32);
+
+        let max_sx = (content_w - w as f32).max(0.0);
+        let max_sy = (content_h - h as f32).max(0.0);
+        let sx = (scroll_x.max(0) as f32).min(max_sx);
+        let sy = (scroll_y.max(0) as f32).min(max_sy);
+
+        // Paint a vertical band around `sy` (with overdraw when the document is taller than
+        // the viewport) so Browsish clients can scroll smoothly at 120fps between server updates.
+        let overdraw = h.min(1024);
+        let sy_u32 = sy.round().max(0.0) as u32;
+        let render_top_y = sy_u32.saturating_sub(overdraw);
+        let max_bottom = content_h.ceil().max(h as f32) as u32;
+        let render_bottom = (sy_u32.saturating_add(h).saturating_add(overdraw)).min(max_bottom);
+        let render_h = render_bottom.saturating_sub(render_top_y).max(h);
+
         let entry_scroll = doc.viewport_scroll();
-        let clip_origin = blitz_dom::Point {
+        let render_origin = blitz_dom::Point {
+            x: sx as f64,
+            y: render_top_y as f64,
+        };
+        let fixed_anchor = blitz_dom::Point {
             x: sx as f64,
             y: sy as f64,
         };
-        // A document crop paints as if the page were scrolled to the clip, like Chrome's
-        // beyond-viewport capture; a viewport fragment keeps fixed boxes where the page shows them.
-        let fixed_anchor = if document_crop {
-            clip_origin
-        } else {
-            entry_scroll
-        };
-        doc.set_viewport_scroll_with_fixed_anchor(clip_origin, fixed_anchor);
+        doc.set_viewport_scroll_with_fixed_anchor(render_origin, fixed_anchor);
+
+        let frame_seq = (u64::from(frame_seq_hi) << 32) | u64::from(frame_seq_lo);
+        let ack_input_seq = (u64::from(ack_seq_hi) << 32) | u64::from(ack_seq_lo);
+        let prev_dl_id = (u64::from(prev_dl_hi) << 32) | u64::from(prev_dl_lo);
+        let known_fonts = unpack_u64_set(known_font_ids);
+        let known_images = unpack_u64_set(known_image_ids);
+
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let base: &mut blitz_dom::BaseDocument = &mut doc;
-            let mut scene = if client_wire {
-                RecordingScene::new()
-            } else {
-                RecordingScene::for_replay()
-            };
-            scene.set_viewport(w, h, sx, sy);
-            scene.raw_images = raw_images;
-            scene.set_render_region(sy, h);
-            if !omit_background {
+            let mut scene = BvsScene::new(w, render_h);
+            {
                 use blitz_dom::util::Color;
                 use peniko::kurbo::Rect;
                 scene.fill(
@@ -424,26 +318,249 @@ impl DomHandle {
                     Affine::IDENTITY,
                     Color::WHITE,
                     None,
-                    &Rect::new(0.0, 0.0, w as f64, h as f64),
+                    &Rect::new(0.0, 0.0, w as f64, render_h as f64),
                     anyrender::AntiAliasing::Enabled,
                 );
             }
-            blitz_paint::paint_scene(&mut scene, base, 1.0, w, h, 0, 0);
-            for (hash, path_bytes) in scene.drain_glyph_outlines() {
-                cache_ref.entry(hash).or_insert(path_bytes);
+            blitz_paint::paint_scene(&mut scene, base, 1.0, w, render_h, 0, 0);
+
+            let dl_id = scene.content_hash();
+            let op_count = scene.op_count();
+            let dl_frame = if dl_id != prev_dl_id {
+                encode_define_display_list(
+                    dl_id,
+                    BvsRect::new(0.0, 0.0, w as f32, render_h as f32),
+                    op_count,
+                    scene.ops_bytes(),
+                )
+            } else {
+                Vec::new()
+            };
+
+            let scroll_node = BvsScrollNode {
+                scroll_id: 1,
+                parent_scroll_id: 0,
+                viewport_rect: BvsRect::new(0.0, 0.0, w as f32, h as f32),
+                content_w,
+                content_h,
+                scroll_x: sx,
+                scroll_y: sy,
+                input: BvsScrollInput {
+                    user_scrollable_x: content_w > w as f32 + 0.5,
+                    user_scrollable_y: content_h > h as f32 + 0.5,
+                    inner_viewport: false,
+                    outer_viewport: true,
+                    overscroll_x: 0,
+                    overscroll_y: 0,
+                },
+            };
+
+            // Layer sits at `(sx, render_top_y)` in scroll-content space so when the client
+            // applies `-scroll_x, -scroll_y`, the painted band lines up at `(0, render_top_y - sy)`.
+            let mut transform = IDENTITY_MATRIX;
+            transform[2] = sx;
+            transform[5] = render_top_y as f32;
+
+            let layer = BvsLayerQuad {
+                layer_id: 1,
+                scroll_id: 1,
+                clip_scroll_id: 0,
+                opacity: 1.0,
+                transform,
+                clip_rect: None,
+                display_list_id: dl_id,
+                blend_mode: BvsBlendMode::SrcOver,
+                filter_blur_sigma: 0.0,
+                backdrop_blur_sigma: 0.0,
+            };
+
+            let scene_frame = encode_scene_frame(
+                frame_seq,
+                ack_input_seq,
+                w as f32,
+                h as f32,
+                if dpr.is_finite() && dpr > 0.0 {
+                    dpr
+                } else {
+                    1.0
+                },
+                0xffff_ffff,
+                &[scroll_node],
+                &[layer],
+            );
+
+            let new_fonts: Vec<_> = scene
+                .drain_fonts()
+                .into_iter()
+                .filter(|f| !known_fonts.contains(&f.font_id))
+                .collect();
+            let new_images: Vec<_> = scene
+                .drain_images()
+                .into_iter()
+                .filter(|img| !known_images.contains(&img.image_id))
+                .collect();
+
+            let mut out = BvsWriter::new(64 + dl_frame.len() + scene_frame.len());
+            out.u64(dl_id);
+            out.f32(content_w);
+            out.f32(content_h);
+            out.f32(sx);
+            out.f32(sy);
+            out.u32(op_count);
+            out.u32(dl_frame.len() as u32);
+            out.bytes(&dl_frame);
+            out.u32(scene_frame.len() as u32);
+            out.bytes(&scene_frame);
+
+            out.u32(new_fonts.len() as u32);
+            for f in &new_fonts {
+                out.u64(f.font_id);
+                out.u32(f.ttc_index);
+                let axes_n = f.axes.len().min(u16::MAX as usize);
+                out.u16(axes_n as u16);
+                for a in &f.axes[..axes_n] {
+                    out.u32(a.tag);
+                    out.f32(a.value);
+                }
+                if let Some(name) =
+                    crate::resources::fonts::font_asset_name_for_hash(f.font_data_key)
+                {
+                    out.u8(BVS_FONT_SRC_ASSET);
+                    out.u32(name.len() as u32);
+                    out.bytes(name.as_bytes());
+                } else if let Some(key) =
+                    crate::resources::fonts::font_engine_key_for_hash(f.font_data_key)
+                {
+                    out.u8(BVS_FONT_SRC_ENGINE_KEY);
+                    out.u32(key.len() as u32);
+                    out.bytes(key.as_bytes());
+                } else if let Some(url) =
+                    crate::resources::fonts::font_url_for_hash(f.font_data_key)
+                {
+                    out.u8(BVS_FONT_SRC_URL);
+                    out.u32(url.len() as u32);
+                    out.bytes(url.as_bytes());
+                } else {
+                    let bytes = f.blob.data();
+                    out.u8(BVS_FONT_SRC_INLINE);
+                    out.u32(bytes.len() as u32);
+                    out.bytes(bytes);
+                }
             }
-            cache_recorded_resources(&mut scene, &mut fonts_ref, &mut images_ref);
-            if let Ok(mut recency) = self.rbi_image_recency.try_borrow_mut() {
-                recency.evict_stale(&mut images_ref, &scene);
+
+            out.u32(new_images.len() as u32);
+            for img in &new_images {
+                out.u64(img.image_id);
+                out.u8(img.encoding as u8);
+                out.u32(img.width);
+                out.u32(img.height);
+                if let Some(key) = img.engine_key {
+                    out.u8(BVS_IMAGE_SRC_ENGINE_KEY);
+                    out.u32(8);
+                    out.u64(key);
+                } else {
+                    let bytes = img.bytes.data();
+                    out.u8(BVS_IMAGE_SRC_INLINE);
+                    out.u32(bytes.len() as u32);
+                    out.bytes(bytes);
+                }
             }
-            scene.finish_framed()
+
+            base.evict_offscreen_inline_layouts();
+            out.buf
         }));
+
         doc.set_viewport_scroll(entry_scroll);
-        // Scrolling paints through strips, so this path must age layouts too;
-        // after the restore, so the band follows the viewport, not the strip.
-        let base: &mut blitz_dom::BaseDocument = &mut doc;
-        base.evict_offscreen_inline_layouts();
         result.unwrap_or_default()
+    }
+
+    /// Encode interactive cursor regions (links, buttons, text inputs) as a
+    /// BVS v1 `CursorRegions` message so the client updates the cursor at 0 RTT.
+    #[wasm_bindgen(js_name = "bvsCursorRegions")]
+    pub fn bvs_cursor_regions(&self, scroll_x: f32, scroll_y: f32) -> Vec<u8> {
+        use ::style::properties::generated::longhands::position::computed_value::T as Position;
+        use ::style::values::computed::ui::CursorKind as CssCursor;
+        if self.layout_mode.get() == LayoutMode::Off {
+            return Vec::new();
+        }
+        self.ensure_layout();
+        let Ok(doc) = self.doc.try_borrow() else {
+            return Vec::new();
+        };
+        let mut regions = Vec::new();
+        for (_id, node) in doc.tree().iter() {
+            let Some(el) = node.element_data() else {
+                continue;
+            };
+            let Some(styles) = node.primary_styles() else {
+                continue;
+            };
+            let tag = el.name.local.as_ref();
+            let is_editable = matches!(tag, "input" | "textarea")
+                || el
+                    .attrs
+                    .iter()
+                    .any(|a| a.name.local.as_ref() == "contenteditable");
+            let cursor = match styles.get_inherited_ui().cursor.keyword {
+                CssCursor::Pointer => 1u8,
+                CssCursor::Text => 2u8,
+                CssCursor::Grab => 3u8,
+                CssCursor::Grabbing => 4u8,
+                CssCursor::NotAllowed => 5u8,
+                CssCursor::EwResize | CssCursor::ColResize => 6u8,
+                CssCursor::NsResize | CssCursor::RowResize => 7u8,
+                CssCursor::NeswResize => 8u8,
+                CssCursor::NwseResize => 9u8,
+                CssCursor::Move => 10u8,
+                CssCursor::Crosshair => 11u8,
+                CssCursor::Wait => 12u8,
+                CssCursor::Progress => 13u8,
+                CssCursor::Help => 14u8,
+                CssCursor::ZoomIn => 15u8,
+                CssCursor::ZoomOut => 16u8,
+                CssCursor::Copy => 17u8,
+                CssCursor::Alias => 18u8,
+                CssCursor::Cell => 19u8,
+                CssCursor::VerticalText => 20u8,
+                CssCursor::ContextMenu => 21u8,
+                CssCursor::None => 22u8,
+                CssCursor::Auto => {
+                    if is_editable {
+                        2u8
+                    } else if tag == "a"
+                        && el.attrs.iter().any(|a| a.name.local.as_ref() == "href")
+                    {
+                        1u8
+                    } else if matches!(tag, "button" | "select") {
+                        1u8
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            let fixed = *styles.get_box().get_position() == Position::Fixed;
+            drop(styles);
+            let rect = bounding_rect_for_node(&doc, node);
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                continue;
+            }
+            let flags = u8::from(fixed) | (u8::from(is_editable) << 2);
+            regions.push(BvsCursorRegion {
+                rect: BvsRect::new(
+                    rect.x as f32 + if fixed { 0.0 } else { scroll_x },
+                    rect.y as f32 + if fixed { 0.0 } else { scroll_y },
+                    (rect.x + rect.width) as f32 + if fixed { 0.0 } else { scroll_x },
+                    (rect.y + rect.height) as f32 + if fixed { 0.0 } else { scroll_y },
+                ),
+                cursor,
+                flags,
+            });
+            if regions.len() >= 1024 {
+                break;
+            }
+        }
+        encode_cursor_regions(scroll_x, scroll_y, &regions)
     }
 
     #[wasm_bindgen(js_name = "setIframeImage")]
@@ -520,8 +637,6 @@ impl DomHandle {
         )
     }
 
-    /// Start counting the damage a caller attributes to its next input; what was
-    /// already pending goes to the screencast, so it is never read as the input's.
     #[wasm_bindgen(js_name = "paintDamageMark")]
     pub fn paint_damage_mark(&self) {
         self.ensure_layout();
@@ -537,8 +652,6 @@ impl DomHandle {
         fan.marked = Some((Vec::new(), false));
     }
 
-    /// Nodes damaged since the last mark or read, as JSON `{ids, overflow}`, leaving out
-    /// `exclude`, its subtree and its ancestors: a control's own hover and focus restyle.
     #[wasm_bindgen(js_name = "paintDamageSince")]
     pub fn paint_damage_since(&self, exclude: u32) -> String {
         self.ensure_layout();
@@ -557,7 +670,7 @@ impl DomHandle {
         drop(fan);
         let target = self.resolve_node_id(exclude);
         let parent = |id: NodeId| base.get_node(id).and_then(|n| n.parent_id());
-        let mut lineage = std::collections::HashSet::new();
+        let mut lineage = HashSet::new();
         let mut cur = target;
         while let Some(id) = cur {
             lineage.insert(id);
@@ -582,8 +695,6 @@ impl DomHandle {
         format!("{{\"ids\":{:?},\"overflow\":{}}}", external, overflow)
     }
 
-    /// Document-space ink bounds for the transformed border box and descendants.
-    /// Null means no box. Partial frames use it for transform-only damage.
     #[wasm_bindgen(js_name = "inkRect")]
     pub fn ink_rect(&self, node_id: u32) -> Option<Vec<f64>> {
         if self.layout_mode.get() == LayoutMode::Off {
@@ -602,7 +713,7 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "pinnedRects")]
     pub fn pinned_rects(&self) -> Option<Vec<f64>> {
-                use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
+        use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
         use ::style::properties::generated::longhands::position::computed_value::T as Position;
         if self.layout_mode.get() == LayoutMode::Off {
             return None;
@@ -629,7 +740,6 @@ impl DomHandle {
                 );
                 drop(styles);
                 if let Some(r) = pinned.then(|| ink_bounds(&doc, id)).flatten() {
-                    // A filter's reach is not modelled: the scroll takes a full frame.
                     let reach = paint_outset(&doc, id)?;
                     let r = r.inflate(reach, reach);
                     out.extend([
@@ -645,634 +755,5 @@ impl DomHandle {
         }))
         .ok()
         .flatten()
-    }
-
-    #[wasm_bindgen(js_name = "renderSceneStats")]
-    pub fn render_scene_stats(&self, scroll_x: i32, scroll_y: i32) -> String {
-        use anyrender::PaintScene as _;
-
-        if self.layout_mode.get() == LayoutMode::Off {
-            return String::new();
-        }
-        self.resolve_until_images_settle();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return String::new(),
-        };
-        let viewport = doc.viewport();
-        let (w, h) = viewport.window_size;
-
-        doc.set_viewport_scroll(blitz_dom::Point {
-            x: scroll_x.max(0) as f64,
-            y: scroll_y.max(0) as f64,
-        });
-
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let base: &mut blitz_dom::BaseDocument = &mut doc;
-            let mut scene = RecordingScene::new();
-            {
-                use blitz_dom::util::Color;
-                use peniko::kurbo::Rect;
-                scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
-                    Color::WHITE,
-                    None,
-                    &Rect::new(0.0, 0.0, w as f64, h as f64),
-                    anyrender::AntiAliasing::Enabled,
-                );
-            }
-            blitz_paint::paint_scene(&mut scene, base, 1.0, w, h, 0, 0);
-            scene.stats_json()
-        }));
-        result.unwrap_or_default()
-    }
-
-    #[wasm_bindgen(js_name = "renderScene")]
-    pub fn render_scene(
-        &self,
-        scroll_x: i32,
-        scroll_y: i32,
-        overdraw_top: u32,
-        overdraw_bottom: u32,
-        omit_background: bool,
-        client_wire: bool,
-    ) -> Vec<u8> {
-        self.render_scene_inner(
-            (scroll_x, scroll_y),
-            overdraw_top,
-            overdraw_bottom,
-            omit_background,
-            client_wire,
-            false,
-        )
-    }
-
-    #[wasm_bindgen(js_name = "renderSceneRaw")]
-    pub fn render_scene_raw(
-        &self,
-        scroll_x: i32,
-        scroll_y: i32,
-        overdraw_top: u32,
-        overdraw_bottom: u32,
-        omit_background: bool,
-        client_wire: bool,
-    ) -> Vec<u8> {
-        self.render_scene_inner(
-            (scroll_x, scroll_y),
-            overdraw_top,
-            overdraw_bottom,
-            omit_background,
-            client_wire,
-            true,
-        )
-    }
-
-    /// Keeps the raw scene in linear memory; `stagedScenePtr` locates its
-    /// bytes until the next call. JS can copy them into a pooled ArrayBuffer
-    /// instead of allocating one for every canvas frame.
-    #[wasm_bindgen(js_name = "renderSceneRawStaged")]
-    pub fn render_scene_raw_staged(
-        &self,
-        scroll_x: i32,
-        scroll_y: i32,
-        overdraw_top: u32,
-        overdraw_bottom: u32,
-        omit_background: bool,
-        client_wire: bool,
-    ) -> u32 {
-        let scene = self.render_scene_inner(
-            (scroll_x, scroll_y),
-            overdraw_top,
-            overdraw_bottom,
-            omit_background,
-            client_wire,
-            true,
-        );
-        let len = scene.len() as u32;
-        *self.staged_scene.borrow_mut() = scene;
-        len
-    }
-
-    /// Address of the last staged scene in linear memory.
-    #[wasm_bindgen(js_name = "stagedScenePtr")]
-    pub fn staged_scene_ptr(&self) -> u32 {
-        self.staged_scene.borrow().as_ptr() as u32
-    }
-
-    fn render_scene_inner(
-        &self,
-        scroll: (i32, i32),
-        overdraw_top: u32,
-        overdraw_bottom: u32,
-        omit_background: bool,
-        client_wire: bool,
-        raw_images: bool,
-    ) -> Vec<u8> {
-        use anyrender::PaintScene as _;
-        let (scroll_x, scroll_y) = scroll;
-        let _ks_span = tracing::info_span!("wasm.record_scene").entered();
-
-        if self.layout_mode.get() == LayoutMode::Off {
-            return Vec::new();
-        }
-        {
-            let _sp = tracing::info_span!("wasm.record_scene.layout").entered();
-            self.resolve_until_images_settle();
-        }
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return Vec::new(),
-        };
-        let viewport = doc.viewport();
-        let (w, h) = viewport.window_size;
-        let sx = scroll_x.max(0) as u32;
-        let sy = scroll_y.max(0) as u32;
-        let effective_overdraw_top = overdraw_top.min(sy);
-        let render_top_y = sy - effective_overdraw_top;
-        let render_h = h
-            .saturating_add(effective_overdraw_top)
-            .saturating_add(overdraw_bottom);
-        doc.set_viewport_scroll(blitz_dom::Point {
-            x: sx as f64,
-            y: render_top_y as f64,
-        });
-
-        let mut cache_ref = match self.rbi_glyph_cache.try_borrow_mut() {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
-        };
-        let mut fonts_ref = match self.rbi_font_bytes.try_borrow_mut() {
-            Ok(f) => f,
-            Err(_) => return Vec::new(),
-        };
-        let mut images_ref = match self.rbi_image_cache.try_borrow_mut() {
-            Ok(i) => i,
-            Err(_) => return Vec::new(),
-        };
-
-        let mut seen_ref = match self.rbi_glyph_seen.try_borrow_mut() {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let mut tables_ref = match self.rbi_font_tables.try_borrow_mut() {
-            Ok(t) => t,
-            Err(_) => return Vec::new(),
-        };
-
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let _sp = tracing::info_span!("wasm.record_scene.paint").entered();
-            let base: &mut blitz_dom::BaseDocument = &mut doc;
-            let mut scene = if client_wire {
-                RecordingScene::new()
-            } else {
-                RecordingScene::for_replay()
-            };
-            scene.set_viewport(w, h, sx, sy);
-            scene.raw_images = raw_images;
-            scene.set_render_region(render_top_y, render_h);
-            fn harvest_glyphs(
-                scene: &mut RecordingScene,
-                cache: &mut HashMap<u64, Vec<u8>>,
-                seen: &mut crate::paint::scene_record::GlyphSeen,
-                tables: &mut crate::paint::scene_record::FontTableCache,
-            ) {
-                for (hash, path_bytes) in scene.drain_glyph_outlines() {
-                    cache.entry(hash).or_insert(path_bytes);
-                }
-                *seen = scene.take_glyph_seen();
-                *tables = scene.take_font_tables();
-            }
-            if let Err(panic) = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                scene.set_glyph_seen(std::mem::take(&mut *seen_ref));
-                scene.set_font_tables(std::mem::take(&mut *tables_ref));
-                if !omit_background {
-                    use blitz_dom::util::Color;
-                    use peniko::kurbo::Rect;
-                    scene.fill(
-                        Fill::NonZero,
-                        Affine::IDENTITY,
-                        Color::WHITE,
-                        None,
-                        &Rect::new(0.0, 0.0, w as f64, render_h as f64),
-                        anyrender::AntiAliasing::Enabled,
-                    );
-                }
-                blitz_paint::paint_scene(&mut scene, base, 1.0, w, render_h, 0, 0);
-            })) {
-                harvest_glyphs(&mut scene, &mut cache_ref, &mut seen_ref, &mut tables_ref);
-                panic::resume_unwind(panic);
-            }
-            harvest_glyphs(&mut scene, &mut cache_ref, &mut seen_ref, &mut tables_ref);
-            cache_recorded_resources(&mut scene, &mut fonts_ref, &mut images_ref);
-            if let Ok(mut recency) = self.rbi_image_recency.try_borrow_mut() {
-                recency.evict_stale(&mut images_ref, &scene);
-            }
-            // Scrolling resolves nothing, so this is where text that scrolled
-            // far out of view drops its shaped layout again.
-            base.evict_offscreen_inline_layouts();
-            scene.finish_framed()
-        }));
-        result.unwrap_or_default()
-    }
-
-    #[wasm_bindgen(js_name = "renderRbiResources")]
-    pub fn render_rbi_resources(
-        &self,
-        glyph_hashes: &[u8],
-        font_metric_hashes: &[u8],
-        image_hashes: &[u8],
-        font_data_hashes: &[u8],
-    ) -> Vec<u8> {
-        let glyph_cache = match self.rbi_glyph_cache.try_borrow() {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
-        };
-        let font_bytes = match self.rbi_font_bytes.try_borrow() {
-            Ok(f) => f,
-            Err(_) => return Vec::new(),
-        };
-        let image_cache = match self.rbi_image_cache.try_borrow() {
-            Ok(i) => i,
-            Err(_) => return Vec::new(),
-        };
-
-        fn parse_hashes(bytes: &[u8]) -> Vec<u64> {
-            let end = bytes.len() - (bytes.len() % 8);
-            let mut out = Vec::with_capacity(end / 8);
-            let mut i = 0;
-            while i + 8 <= end {
-                let mut buf = [0u8; 8];
-                buf.copy_from_slice(&bytes[i..i + 8]);
-                out.push(u64::from_le_bytes(buf));
-                i += 8;
-            }
-            out
-        }
-        let glyphs = parse_hashes(glyph_hashes);
-        let fonts = parse_hashes(font_metric_hashes);
-        let images = parse_hashes(image_hashes);
-        let font_datas = parse_hashes(font_data_hashes);
-
-        let mut resolved_glyphs: Vec<(u64, &[u8])> = Vec::with_capacity(glyphs.len());
-        for h in &glyphs {
-            if let Some(bytes) = glyph_cache.get(h) {
-                resolved_glyphs.push((*h, bytes.as_slice()));
-            }
-        }
-        let mut resolved_fonts: Vec<(u64, Vec<u8>)> = Vec::with_capacity(fonts.len());
-        for h in &fonts {
-            if let Some((blob, idx)) = font_bytes.get(h) {
-                if let Some(metrics) =
-                    crate::paint::scene_record::extract_font_metrics(blob.data(), *idx)
-                {
-                    resolved_fonts.push((*h, metrics));
-                }
-            }
-        }
-        enum FontDataRef<'a> {
-            Asset(String),
-            Blob(&'a [u8]),
-        }
-        struct ResolvedImage<'a> {
-            hash: u64,
-            width: u32,
-            height: u32,
-            format: u8,
-            needed: (u32, u32),
-            bytes: &'a [u8],
-        }
-        let mut resolved_font_datas: Vec<(u64, u32, FontDataRef)> =
-            Vec::with_capacity(font_datas.len());
-        for h in &font_datas {
-            if let Some(name) = crate::resources::fonts::font_asset_name_for_hash(*h) {
-                let idx = font_bytes.get(h).map(|(_, i)| *i).unwrap_or(0);
-                resolved_font_datas.push((*h, idx, FontDataRef::Asset(name.to_string())));
-            } else if let Some(key) = crate::resources::fonts::font_engine_key_for_hash(*h) {
-                let idx = font_bytes.get(h).map(|(_, i)| *i).unwrap_or(0);
-                resolved_font_datas.push((*h, idx, FontDataRef::Asset(key)));
-            } else if let Some(url) = crate::resources::fonts::font_url_for_hash(*h) {
-                let idx = font_bytes.get(h).map(|(_, i)| *i).unwrap_or(0);
-                resolved_font_datas.push((*h, idx, FontDataRef::Asset(url)));
-            } else if let Some((blob, idx)) = font_bytes.get(h) {
-                resolved_font_datas.push((*h, *idx, FontDataRef::Blob(blob.data())));
-            }
-        }
-        let mut resolved_images: Vec<ResolvedImage<'_>> = Vec::with_capacity(images.len());
-        for h in &images {
-            if image_cache.get(h).is_none() {
-                crate::console_warn_str(&format!(
-                    "[ks-rbi] image hash {h} not in rbi_image_cache ({} entries)",
-                    image_cache.len()
-                ));
-            }
-            if let Some(info) = image_cache.get(h) {
-                let format = if *h & crate::paint::scene_record::ENGINE_KEY_MARKER != 0
-                    && info.wire_bytes.data().is_empty()
-                {
-                    IMAGE_FORMAT_ENGINE_REF
-                } else {
-                    info.format
-                };
-                resolved_images.push(ResolvedImage {
-                    hash: *h,
-                    width: info.width,
-                    height: info.height,
-                    format,
-                    needed: (info.needed_w, info.needed_h),
-                    bytes: info.wire_bytes.data(),
-                });
-            }
-        }
-
-        let payload_total: usize = resolved_glyphs
-            .iter()
-            .map(|(_, p)| p.len() + 1)
-            .sum::<usize>()
-            + resolved_fonts.iter().map(|(_, p)| p.len()).sum::<usize>()
-            + resolved_images
-                .iter()
-                .map(|image| {
-                    if image.format == IMAGE_FORMAT_ENGINE_REF {
-                        17
-                    } else if image.format == 2 {
-                        image.bytes.len() + 17
-                    } else {
-                        image.bytes.len() + 9
-                    }
-                })
-                .sum::<usize>()
-            + resolved_font_datas
-                .iter()
-                .map(|(_, _, r)| match r {
-                    FontDataRef::Asset(n) => n.len() + 5,
-                    FontDataRef::Blob(b) => b.len() + 5,
-                })
-                .sum::<usize>();
-        let total = resolved_glyphs.len()
-            + resolved_fonts.len()
-            + resolved_images.len()
-            + resolved_font_datas.len();
-        let entry_headers = 13 * total;
-        let mut out = Vec::with_capacity(4 + entry_headers + payload_total);
-        out.extend_from_slice(&(total as u32).to_le_bytes());
-        for (hash, path_bytes) in &resolved_glyphs {
-            out.push(crate::paint::scene_record::RBI_RESOURCE_KIND_GLYPH);
-            out.extend_from_slice(&hash.to_le_bytes());
-            let len = path_bytes.len() as u32 + 1;
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(path_bytes);
-            out.push(crate::paint::scene_record::PATH_END_TAG);
-        }
-        for (hash, metrics) in &resolved_fonts {
-            out.push(crate::paint::scene_record::RBI_RESOURCE_KIND_FONT_METRICS);
-            out.extend_from_slice(&hash.to_le_bytes());
-            out.extend_from_slice(&(metrics.len() as u32).to_le_bytes());
-            out.extend_from_slice(metrics);
-        }
-        for image in &resolved_images {
-            out.push(crate::paint::scene_record::RBI_RESOURCE_KIND_IMAGE);
-            out.extend_from_slice(&image.hash.to_le_bytes());
-            let is_ref = image.format == IMAGE_FORMAT_ENGINE_REF;
-            let prefix = if image.format == 2 || is_ref { 17 } else { 9 };
-            let body_len = if is_ref { 0 } else { image.bytes.len() };
-            out.extend_from_slice(&((body_len + prefix) as u32).to_le_bytes());
-            out.extend_from_slice(&image.width.to_le_bytes());
-            out.extend_from_slice(&image.height.to_le_bytes());
-            out.push(image.format);
-            if image.format == 2 || is_ref {
-                out.extend_from_slice(&image.needed.0.to_le_bytes());
-                out.extend_from_slice(&image.needed.1.to_le_bytes());
-            }
-            if !is_ref {
-                out.extend_from_slice(image.bytes);
-            }
-        }
-        for (hash, idx, r) in &resolved_font_datas {
-            out.push(crate::paint::scene_record::RBI_RESOURCE_KIND_FONT_DATA);
-            out.extend_from_slice(&hash.to_le_bytes());
-            let (ref_type, body): (u8, &[u8]) = match r {
-                FontDataRef::Asset(n) => (
-                    crate::paint::scene_record::FONT_DATA_REF_ASSET,
-                    n.as_bytes(),
-                ),
-                FontDataRef::Blob(b) => (crate::paint::scene_record::FONT_DATA_REF_BLOB, b),
-            };
-            out.extend_from_slice(&((body.len() + 5) as u32).to_le_bytes());
-            out.push(ref_type);
-            out.extend_from_slice(&idx.to_le_bytes());
-            out.extend_from_slice(body);
-        }
-        out
-    }
-
-    #[wasm_bindgen(js_name = "renderSceneInlineResources")]
-    pub fn render_scene_inline_resources(
-        &self,
-        scene: &[u8],
-        have_images: &[u8],
-        have_fonts: &[u8],
-    ) -> Vec<u8> {
-        let header = match crate::paint::scene_decode::parse_header(scene) {
-            Ok(h) => h,
-            Err(_) => return Vec::new(),
-        };
-        let resources = match crate::paint::scene_decode::parse_resources(scene, &header) {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
-        let have_img = unpack_u64_set(have_images);
-        let have_fnt = unpack_u64_set(have_fonts);
-        let mut image_hashes: Vec<u8> = Vec::new();
-        for (hash, res) in &resources.by_hash {
-            if res.format != 0 && !have_img.contains(hash) {
-                image_hashes.extend_from_slice(&hash.to_le_bytes());
-            }
-        }
-        let mut font_data_hashes: Vec<u8> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for meta in resources.font_meta.values() {
-            if meta.blob_hash != 0 {
-                let key =
-                    crate::paint::scene_record::font_data_key(meta.blob_hash, meta.face_index);
-                if seen.insert(key) && !have_fnt.contains(&key) {
-                    font_data_hashes.extend_from_slice(&key.to_le_bytes());
-                }
-            }
-        }
-        if image_hashes.is_empty() && font_data_hashes.is_empty() {
-            return Vec::new();
-        }
-        self.render_rbi_resources(&[], &[], &image_hashes, &font_data_hashes)
-    }
-
-    #[wasm_bindgen(js_name = "renderSceneRoundtrip")]
-    pub fn render_scene_roundtrip(&self, scroll_x: i32, scroll_y: i32) -> String {
-        use anyrender::PaintScene as _;
-
-        if self.layout_mode.get() == LayoutMode::Off {
-            return String::new();
-        }
-        self.resolve_until_images_settle();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return String::new(),
-        };
-        let viewport = doc.viewport();
-        let (w, h) = viewport.window_size;
-        let sx = scroll_x.max(0) as u32;
-        let sy = scroll_y.max(0) as u32;
-        doc.set_viewport_scroll(blitz_dom::Point {
-            x: sx as f64,
-            y: sy as f64,
-        });
-
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let base: &mut blitz_dom::BaseDocument = &mut doc;
-            let mut scene = RecordingScene::new();
-            scene.set_viewport(w, h, sx, sy);
-            {
-                use blitz_dom::util::Color;
-                use peniko::kurbo::Rect;
-                scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
-                    Color::WHITE,
-                    None,
-                    &Rect::new(0.0, 0.0, w as f64, h as f64),
-                    anyrender::AntiAliasing::Enabled,
-                );
-            }
-            blitz_paint::paint_scene(&mut scene, base, 1.0, w, h, 0, 0);
-
-            let enc_fill = scene.fill_count();
-            let enc_stroke = scene.stroke_count();
-            let enc_push_layer = scene.push_layer_count();
-            let enc_push_clip = scene.push_clip_layer_count();
-            let enc_pop = scene.pop_layer_count();
-            let enc_glyph_runs = scene.glyph_run_count();
-            let enc_glyphs = scene.glyph_count();
-            let enc_fonts = scene.font_count();
-            let enc_images = scene.image_count();
-            let enc_ops = scene.op_count();
-            let op_stream_len = scene.op_stream().len();
-
-            let framed = scene.finish_framed();
-            let framed_len = framed.len();
-
-            let mut vis = crate::paint::scene_decode::StatsVisitor::default();
-            let header_res = crate::paint::scene_decode::parse_header(&framed);
-            let (decode_ok, decode_err) =
-                match crate::paint::scene_decode::decode(&framed, &mut vis) {
-                    Ok(_h) => (true, String::new()),
-                    Err(e) => (false, e.to_string()),
-                };
-            let (dec_res_count, dec_res_bytes, dec_glyph_outlines, dec_font_meta, resources_ok) =
-                match header_res.as_ref() {
-                    Ok(h) => match crate::paint::scene_decode::parse_resources(&framed, h) {
-                        Ok(r) => {
-                            let bytes_total: usize = r.by_hash.values().map(|e| e.data.len()).sum();
-                            let all_op_hashes_resolved = vis
-                                .distinct_image_hashes
-                                .iter()
-                                .all(|h| r.by_hash.contains_key(h));
-                            let all_fonts_resolved = vis
-                                .distinct_font_ids
-                                .iter()
-                                .all(|fid| r.font_meta.contains_key(fid));
-                            let ok = r.by_hash.len() == enc_images
-                                && all_op_hashes_resolved
-                                && all_fonts_resolved;
-                            (
-                                r.by_hash.len(),
-                                bytes_total,
-                                r.glyph_outlines.len(),
-                                r.font_meta.len(),
-                                ok,
-                            )
-                        }
-                        Err(_) => (0, 0, 0, 0, false),
-                    },
-                    Err(_) => (0, 0, 0, 0, false),
-                };
-
-            let round_trip_ok = decode_ok
-                && resources_ok
-                && vis.fill == enc_fill
-                && vis.stroke == enc_stroke
-                && vis.push_layer == enc_push_layer
-                && vis.push_clip_layer == enc_push_clip
-                && vis.pop_layer == enc_pop
-                && (vis.glyph_run + vis.text_run) == enc_glyph_runs
-                && vis.distinct_font_ids.len() == enc_fonts
-                && vis.distinct_image_hashes.len() == enc_images;
-
-            format!(
-                concat!(
-                    "{{",
-                    "\"framedBytes\":{fb},",
-                    "\"headerBytes\":{hb},",
-                    "\"opStreamBytes\":{ob},",
-                    "\"encoder\":{{\"opCount\":{eo},\"fill\":{ef},\"stroke\":{es},\"pushLayer\":{epl},\"pushClipLayer\":{epc},\"popLayer\":{epo},\"glyphRun\":{egr},\"glyphs\":{egs},\"fonts\":{efc},\"images\":{eic}}},",
-                    "\"decoder\":{{\"fill\":{df},\"stroke\":{ds},\"pushLayer\":{dpl},\"pushClipLayer\":{dpc},\"popLayer\":{dpo},\"glyphRun\":{dgr},\"glyphs\":{dgs},\"fonts\":{dfc},\"images\":{dic}}},",
-                    "\"paints\":{{\"solid\":{dps},\"gradient\":{dpg},\"image\":{dpi},\"gradientStops\":{dgst}}},",
-                    "\"resources\":{{\"count\":{drc},\"totalBytes\":{drb},\"ok\":{ro},\"glyphOutlines\":{dgo},\"fontMeta\":{dfm}}},",
-                    "\"roundTripOk\":{rt},",
-                    "\"decodeOk\":{dk},",
-                    "\"decodeError\":\"{de}\"",
-                    "}}"
-                ),
-                fb = framed_len,
-                hb = crate::paint::scene_record::HEADER_SIZE,
-                ob = op_stream_len,
-                eo = enc_ops,
-                ef = enc_fill, es = enc_stroke,
-                epl = enc_push_layer, epc = enc_push_clip, epo = enc_pop,
-                egr = enc_glyph_runs, egs = enc_glyphs,
-                efc = enc_fonts, eic = enc_images,
-                df = vis.fill, ds = vis.stroke,
-                dpl = vis.push_layer, dpc = vis.push_clip_layer, dpo = vis.pop_layer,
-                dgr = vis.glyph_run, dgs = vis.glyph_total,
-                dfc = vis.distinct_font_ids.len(), dic = vis.distinct_image_hashes.len(),
-                dps = vis.solid_paints, dpg = vis.gradient_paints, dpi = vis.image_paints,
-                dgst = vis.gradient_stops,
-                drc = dec_res_count, drb = dec_res_bytes, ro = resources_ok,
-                dgo = dec_glyph_outlines, dfm = dec_font_meta,
-                rt = round_trip_ok,
-                dk = decode_ok,
-                de = decode_err.replace('"', "'"),
-            )
-        }));
-        result.unwrap_or_default()
-    }
-}
-
-#[cfg(test)]
-mod rbi_have_keys {
-    use super::unpack_u64_set;
-
-    #[test]
-    fn reads_little_endian_keys() {
-        let mut b = Vec::new();
-        b.extend_from_slice(&1u64.to_le_bytes());
-        b.extend_from_slice(&0xDEAD_BEEF_1234_5678u64.to_le_bytes());
-        let got = unpack_u64_set(&b);
-        assert!(got.contains(&1));
-        assert!(got.contains(&0xDEAD_BEEF_1234_5678));
-        assert_eq!(got.len(), 2);
-    }
-
-    #[test]
-    fn empty_means_nothing_delivered() {
-        assert!(unpack_u64_set(&[]).is_empty());
-    }
-
-    #[test]
-    fn a_truncated_tail_is_dropped_not_misread() {
-        let mut b = 7u64.to_le_bytes().to_vec();
-        b.extend_from_slice(&[9, 9, 9]);
-        let got = unpack_u64_set(&b);
-        assert_eq!(got.len(), 1);
-        assert!(got.contains(&7));
     }
 }

@@ -18,7 +18,6 @@ import { CdpInvalidParams, CdpMethodNotFound, defineDomain, type CdpDomain } fro
 import { CDP_COMMAND_UNHANDLED } from "./types.ts";
 import {
   targetDomain,
-  rendererSession,
   engineSession,
   oopifSession,
   findOopifFrameBySession,
@@ -125,11 +124,6 @@ export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpRe
         } satisfies CdpReplyBody<"Browser.getVersion">,
         sessionId: req.sessionId,
       };
-    }
-    if (req.sessionId && req.sessionId === ctx.browser.rendererSessionId) {
-      const result = await runDomain(ctx, req, rendererSession);
-      ctx.browser.networkEvents.drain();
-      return { id: req.id, result: result ?? {}, sessionId: req.sessionId };
     }
     if (req.sessionId && req.sessionId === ctx.browser.engineSessionId) {
       const result = await runDomain(ctx, req, engineSession);

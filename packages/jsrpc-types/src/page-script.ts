@@ -12,7 +12,6 @@ import type {
   PackedResult,
 } from "./shared.ts";
 import type { QueryDomArgs, QueryDomMethod, QueryDomResult } from "./query-dom.ts";
-import type { RenderPort } from "./page-renderer.ts";
 import type {
   WorkerEventParams,
   WorkerImportedScript,
@@ -107,13 +106,6 @@ export interface NavigateOptions {
   // Whether the document's COOP/COEP headers made it cross-origin isolated.
   crossOriginIsolated?: boolean;
   darkColorScheme?: boolean;
-  ttyUaCss?: number;
-  ttyCss?: string;
-  ttyCellW?: number;
-  ttyCellH?: number;
-  // Set while a scene stream follows the target: the page records one scene once it has parsed
-  // and its stylesheets are in, before its scripts run, and sends it as `kitesurf.earlyScene`.
-  earlyScene?: { producer?: "client" };
 }
 
 export interface NavigateSummary extends Partial<JsWindowDrain> {
@@ -272,7 +264,6 @@ export interface KeyEventInit extends ModifierKeys {
   keyCode?: number;
   location?: number;
   repeat?: boolean;
-  ttyKeyboard?: boolean;
 }
 
 export interface NavigatePost {
@@ -394,8 +385,6 @@ export interface RetainedPageScriptSession {
     params: PageScriptWireParams[M],
     meta: WireMeta,
   ): Promise<PageScriptReply<M>>;
-  /** Mints a renderer pull port attached to this retained PageScript generation. */
-  makeRenderPort(): RenderPort & Rpc.RpcTargetBranded;
   close(): Promise<void>;
 }
 
@@ -408,8 +397,6 @@ export interface ReceivedSessionInit {
 }
 
 export type PageScriptEntrypoint = PageScriptSession & {
-  // Use the retained-session form for live DOM; entrypoint calls can hit a cold sibling isolate.
-  makeRenderPort(): RenderPort & Rpc.RpcTargetBranded;
   openSession(init: OpenSessionInit): RetainedPageScriptSessionTarget;
   killIsolate(reason?: string): void;
 } & Rpc.WorkerEntrypointBranded;
@@ -456,9 +443,6 @@ export interface UpstreamEvents {
     cookieWrites?: string[]; // set for a cross-document navigation (kind "navigate")
   };
   "kitesurf.paintDirty": Record<never, never>;
-  // The scene NavigateOptions.earlyScene asks for. The engine streams it as the document's first
-  // frame, since the navigation does not return until the document's scripts have run.
-  "kitesurf.earlyScene": { reply: QueryDomResult<"recordScene"> };
   // The wasm module trapped and is poisoned; `message` is the trap's.
   "kitesurf.wasmTerminated": { message: string };
   "kitesurf.postMessage": {

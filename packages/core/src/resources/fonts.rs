@@ -17,7 +17,7 @@ use parley::FontContext;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::paint::font_container::{inflate_font_container, FontContainer, MAX_DECOMPRESSED_FONT_BYTES};
-use crate::paint::scene_record::{font_data_key, fx_hash_u64};
+use crate::paint::bvs_scene::{font_data_key, fx_hash_u64};
 
 thread_local! {
     static SHARED_FONT_CONTEXT: RefCell<Option<FontContext>> = const { RefCell::new(None) };
@@ -188,6 +188,17 @@ pub(crate) fn strip_outline_tables(bytes: &[u8]) -> Option<Vec<u8>> {
         strip_sfnt_tables(bytes, &OUTLINE_STRIP_TABLES_WITH_GVAR)
     } else {
         strip_sfnt_tables(bytes, &OUTLINE_STRIP_TABLES)
+    }
+}
+
+#[wasm_bindgen(js_name = "inflateFontToSfnt")]
+pub fn inflate_font_to_sfnt(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    match inflate_font_container(&bytes) {
+        FontContainer::Sfnt => Some(bytes),
+        FontContainer::Inflated(sfnt) if sfnt.len() <= MAX_DECOMPRESSED_FONT_BYTES as usize => {
+            Some(sfnt)
+        }
+        _ => None,
     }
 }
 

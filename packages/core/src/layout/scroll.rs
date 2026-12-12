@@ -244,7 +244,7 @@ fn node_scroll_excess(doc: &BaseDocument, node: &Node, scale: f64) -> (f32, f32)
 
 /// Root viewport scrolling overflow past its client box. The body and
 /// root-hoisted abspos children contribute; fixed boxes do not.
-fn root_scroll_excess(doc: &BaseDocument, scale: f64) -> (f32, f32) {
+pub(crate) fn root_scroll_excess(doc: &BaseDocument, scale: f64) -> (f32, f32) {
     use ::style::properties::generated::longhands::position::computed_value::T as Position;
     let root = doc.root_element();
     let layout = root.final_layout();

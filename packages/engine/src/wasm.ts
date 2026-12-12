@@ -14,8 +14,8 @@ import {
   DomHandle,
   DocScanner,
   ks_parse_stylesheet_structured,
-  ks_render_html_to_image,
   stripFontForShaping as ks_strip_font_for_shaping,
+  inflateFontToSfnt as ks_inflate_font_to_sfnt,
   __setBridgeFetchResource,
 } from "kitesurf-core";
 
@@ -157,21 +157,14 @@ export function parseStyleSheetRules(css: string): ParsedStyleSheetRules {
   return ks_parse_stylesheet_structured(css).rules;
 }
 
-export function renderHtmlToImage(
-  html: string,
-  baseUrl: string,
-  width: number,
-  height: number,
-  format: "png" | "jpeg" | "webp",
-  quality: number,
-): Uint8Array {
-  ensureInit();
-  return ks_render_html_to_image(html, baseUrl, width, height, format, quality);
-}
-
 export function stripFontForShaping(bytes: Uint8Array): Uint8Array | undefined {
   ensureInit();
   return ks_strip_font_for_shaping(bytes);
+}
+
+export function inflateFontToSfnt(bytes: Uint8Array): Uint8Array | undefined {
+  ensureInit();
+  return ks_inflate_font_to_sfnt(bytes);
 }
 
 export type { DomHandle };

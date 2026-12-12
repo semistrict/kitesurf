@@ -8,7 +8,6 @@ import type { Protocol } from "devtools-protocol";
 import type { ProtocolMapping } from "devtools-protocol/types/protocol-mapping";
 import type { CdpResultlessReplyExtensions } from "./protocol-extensions.ts";
 import type { NetworkEventTracker } from "./network-events.ts";
-import type { PageRendererManager } from "../eval/page-renderer.ts";
 import type { DynamicWorkerBudget, WorkerLease } from "../eval/worker-budget.ts";
 import type { DedicatedWorkers } from "./dedicated-workers.ts";
 import type { PrespawnedFrame } from "../eval/oopif-render.ts";
@@ -152,31 +151,25 @@ export interface BrowserState {
   layoutMode: "full" | "off";
   cdpDebug: boolean;
   isolateCapOverrides?: PageIsolateCapOverrides;
-  ttyKeyboard?: boolean;
   // Page.addScriptToEvaluateOnNewDocument sent without a session id is not
   // target-scoped; it applies to every target the connection opens.
   preNavScripts: Map<string, string>;
   learnedInsertedScripts: LearnedScripts;
   pendingBindings: Set<string>;
 
-  ttyUaCss?: number;
-  ttyCellW?: number;
-  ttyCellH?: number;
-
   darkColorScheme?: boolean;
 
   execContextSeq: number;
   runtimeEnabledSessions: Set<string>;
-  rendererManager: PageRendererManager | null;
   workerBudget: DynamicWorkerBudget;
   dedicatedWorkers: DedicatedWorkers;
   skipSpeculativeRaster: boolean;
   skipPartialRaster: boolean;
   fontDefer: boolean;
   fontProfile: FontProfile;
-  rendererSessionId: string | null;
   engineSessionId: string | null;
   wsClosing: boolean;
+  onPaintDirty?: (targetId: string) => void;
 
   attributionHeaders: Record<string, string>;
 }

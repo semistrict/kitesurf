@@ -20,7 +20,6 @@ import {
   initiatorOriginOf,
 } from "./page.ts";
 import { applyCookieWrites } from "./runtime.ts";
-import { terminalSceneWheelQueue } from "./scene-stream.ts";
 import {
   fenceWheelQueues,
   flushWheelQueues,
@@ -229,29 +228,6 @@ export const inputDomain = defineDomain("Input", {
 
       if (evType === "wheel") {
         await flushPendingMove(ctx, target);
-        const stream = ctx.browser.screencasts.get(target.targetId);
-        const ownerScreencast =
-          stream?.ownerSessionId === (req.sessionId || undefined) ? stream : null;
-        const queue =
-          ownerScreencast?.wheelQueue ??
-          terminalSceneWheelQueue(ctx.browser, target.targetId, req.sessionId);
-        if (queue) {
-          await waitForWheelHandoffDrain(ctx.browser, target.targetId, req.sessionId);
-          await flushWheelQueues(ctx.browser, target.targetId, req.sessionId, queue);
-          if (
-            (ownerScreencast
-              ? ownerScreencast.wheelQueue === queue &&
-                ownerScreencast.ownerSessionId === (req.sessionId || undefined)
-              : terminalSceneWheelQueue(ctx.browser, target.targetId, req.sessionId) === queue) &&
-            queue.isAccepting &&
-            target.wheelTeardownDepth === 0
-          ) {
-            assertExpected(target);
-            configureWheelDispatch(ctx, target, req.sessionId, queue);
-            await queue.enqueue(init);
-            return {};
-          }
-        }
         await waitForWheelHandoffDrain(ctx.browser, target.targetId, req.sessionId);
         await flushWheelQueues(ctx.browser, target.targetId, req.sessionId);
         if (target.wheelTeardownDepth > 0) return {};
@@ -358,7 +334,6 @@ export const inputDomain = defineDomain("Input", {
         shiftKey: hasModifier(p.modifiers, 8),
         location: p.location ?? 0,
         repeat: p.autoRepeat === true,
-        ttyKeyboard: ctx.browser.ttyKeyboard || !!ctx.browser.ttyUaCss,
       };
       const releaseWheelFences = await fenceWheelQueues(
         ctx.browser,

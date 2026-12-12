@@ -187,10 +187,6 @@ export declare function setDarkColorScheme(dark: boolean): void;
 
 export declare function monoAdvancePerEm(): number;
 
-export declare function setTtyUaCss(css: string): void;
-
-export declare function setTtyCellGrid(w: number, h: number): void;
-
 // boa's code store (core boa_code_store.rs): an append log where put returns a key >= 0, or -1
 // to keep the bytes resident; read returns exactly len bytes from that key's offset.
 export declare function ks_set_code_store(

@@ -7,7 +7,6 @@
 import type { NavigateOptions } from "@kitesurf/jsrpc-types/page-script";
 import type { CommittedOrigin } from "@kitesurf/jsrpc-types/frame-origin";
 import type { SandboxRestrictions } from "@kitesurf/script-gate";
-import type { PageRendererManager } from "./page-renderer.ts";
 
 export interface RasterizeOptions {
   format: string;
@@ -497,74 +496,4 @@ export async function discardPrespawnedFrame(
   final = false,
 ): Promise<void> {
   await discardFrameIsolate(pre.stub, pre.warmup, reason, final);
-}
-
-export async function recordAndRasterizeFrame(
-  renderer: PageRendererManager,
-  stub: PageScriptStub,
-  opts: {
-    raster?: Partial<RasterizeOptions>;
-    sinceSeq?: number;
-  } = {},
-): Promise<RenderFrameResult | RenderFrameError> {
-  const rasterOpts: RasterizeOptions = {
-    format: opts.raster?.format ?? "rgba",
-    quality: opts.raster?.quality ?? 90,
-    omitBackground: opts.raster?.omitBackground ?? false,
-  };
-  let res: Awaited<ReturnType<PageRendererManager["renderFrame"]>>;
-  try {
-    res = await renderer.renderFrame(stub, {
-      ...rasterOpts,
-      ...(typeof opts.sinceSeq === "number" ? { sinceSeq: opts.sinceSeq } : {}),
-    });
-  } catch (e) {
-    return {
-      ok: false,
-      error: `child renderFrame threw: ${e instanceof Error ? e.message : String(e)}`,
-    };
-  }
-  if (res.unchanged === true) {
-    return {
-      ok: true,
-      bytes: new Uint8Array(0),
-      seq: typeof res.seq === "number" ? res.seq : undefined,
-      finalUrl: "",
-      sceneBytes: 0,
-    };
-  }
-  if (!res.ok || !res.bytes) {
-    return { ok: false, error: res.error ?? "pageRenderer renderFrame failed" };
-  }
-  if (rasterOpts.format === "rgba") {
-    if (res.bytes.length < RGBA_FRAME_HEADER_BYTES) {
-      return { ok: false, error: "rgba envelope too short" };
-    }
-    const dv = new DataView(res.bytes.buffer, res.bytes.byteOffset, res.bytes.byteLength);
-    const w = dv.getUint32(0, true);
-    const h = dv.getUint32(4, true);
-    const expected = RGBA_FRAME_HEADER_BYTES + w * h * RGBA_BYTES_PER_PIXEL;
-    if (res.bytes.length !== expected) {
-      return {
-        ok: false,
-        error: `rgba envelope size mismatch: got ${res.bytes.length}, want ${expected} for ${w}×${h}`,
-      };
-    }
-    return {
-      ok: true,
-      bytes: res.bytes.subarray(RGBA_FRAME_HEADER_BYTES),
-      width: w,
-      height: h,
-      seq: typeof res.seq === "number" ? res.seq : undefined,
-      finalUrl: "",
-      sceneBytes: 0,
-    };
-  }
-  return {
-    ok: true,
-    bytes: res.bytes,
-    seq: typeof res.seq === "number" ? res.seq : undefined,
-    finalUrl: "",
-    sceneBytes: 0,
-  };
 }

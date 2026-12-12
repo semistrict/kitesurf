@@ -436,73 +436,41 @@ export interface QueryDomMethods {
       nextRafDelayMs?: number;
     };
   };
-  recordScene: {
-    // CDP params pass through unknown; narrow each field in PageScript before use.
+  recordBvsFrame: {
     args: {
-      producer?: unknown;
-      sinceSeq?: unknown;
-      omitBackground?: unknown;
-      clip?: unknown;
-      // The clip is a crop of the whole document, so fixed boxes anchor at its origin.
-      documentCrop?: unknown;
-      allowPartial?: unknown;
-      allowScrollShift?: unknown;
-      baseSeq?: unknown;
-      inlineResources?: unknown;
-      pumpRaf?: unknown;
-      frameIntervalMs?: unknown;
-      // Arm a scene-stream wake independently from the screencast wake.
-      armWake?: unknown;
-      // Packed little-endian u64 resource hashes already held by the RBI connection.
-      haveImages?: Uint8Array;
-      haveFonts?: Uint8Array;
-      // CDP keeps images encoded; the private render port selects this mode.
-      images?: "raw" | "encoded";
+      sinceSeq?: number;
+      dpr?: number;
+      frameSeq?: number;
+      ackInputSeq?: number;
+      prevDisplayListIdLo?: number;
+      prevDisplayListIdHi?: number;
+      knownFontIds?: Uint8Array;
+      knownImageIds?: Uint8Array;
+      pumpRaf?: boolean;
+      frameIntervalMs?: number;
+      armWake?: boolean;
     };
     result: {
-      scene?: Uint8Array | null;
-      resourceBatch?: Uint8Array | null;
-      unchanged?: boolean;
-      // True when the scene consumer can sleep until a paintDirty event.
-      idle?: boolean;
+      packet?: Uint8Array;
       seq?: number;
-      partial?: boolean;
-      clip?: { x: number; y: number; w: number; h: number } | null;
-      shift?: { x: number; y: number };
-      patches?: { clip: { x: number; y: number; w: number; h: number }; scene: Uint8Array }[];
-      baseSeq?: number;
+      unchanged?: boolean;
+      idle?: boolean;
       scrollX?: number;
       scrollY?: number;
-      error?: string;
-      damageCount?: number;
-      layoutDirty?: boolean;
-      skipReason?: string;
+      nextRafDelayMs?: number;
       pumped?: number;
       pumpMs?: number;
-      nextRafDelayMs?: number;
+      error?: string;
     };
   };
-  getPaintResources: {
-    args: { imageHashes: Uint8Array; fontDataHashes: Uint8Array };
-    result: { batch?: Uint8Array; error?: string };
+  bvsCursorRegions: {
+    args: EmptyArgs;
+    result: { frame?: Uint8Array; error?: string };
   };
-  // Resolve font bytes by URL or by the renderer's engine-keyed fallback.
+  // Resolve font bytes by URL or by engine key fallback.
   getFontUrlData: {
     args: { url?: string; key?: string };
     result: { bytes?: Uint8Array | null; error?: string };
-  };
-  recordPdfScenes: {
-    args: {
-      width: number;
-      height: number;
-      marginTop: number;
-      marginRight: number;
-      marginBottom: number;
-      marginLeft: number;
-    };
-    // Each page is a little-endian byte length followed by its scene; a zero length starts an
-    // error frame carrying the message length and the message.
-    result: { pages?: ReadableStream<Uint8Array>; pageCount?: number; error?: string };
   };
   getOuterHTMLAndSeq: {
     args: EmptyArgs;

@@ -18,7 +18,7 @@ use blitz_html::{HtmlDocument, HtmlProvider, ScriptingHtmlProvider};
 use blitz_traits::NodeId;
 use wasm_bindgen::prelude::*;
 
-use paint::render::{DamageFanout, RbiImageRecency};
+use paint::render::DamageFanout;
 use style::transitions::{
     collect_animation_events, AnimationEvent, AnimationStates, TransitionEvent, TransitionStates,
 };
@@ -47,7 +47,6 @@ mod test_assets;
 #[cfg(test)]
 mod test_support;
 mod text_encoding;
-mod tty;
 
 type HandleMap<K, V> = rustc_hash::FxHashMap<K, V>;
 
@@ -467,36 +466,6 @@ pub(crate) static STYLE_CASCADE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mut
 
 static DIMS_ONLY_IMAGES: AtomicBool = AtomicBool::new(false);
 
-thread_local! {
-    static TTY_UA_SHEET: RefCell<Option<UserAgentStylesheet>> =
-        const { RefCell::new(None) };
-}
-
-#[wasm_bindgen(js_name = "setTtyUaCss")]
-pub fn set_tty_ua_css(css: String) {
-    TTY_UA_SHEET.with(|c| {
-        *c.borrow_mut() = if css.trim().is_empty() {
-            None
-        } else {
-            Some(UserAgentStylesheet::parse(&css))
-        };
-    });
-}
-
-thread_local! {
-    static TTY_CELL: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
-}
-
-#[wasm_bindgen(js_name = "setTtyCellGrid")]
-pub fn set_tty_cell_grid(w: f32, h: f32) {
-    let ok = |v: f32| v.is_finite() && v >= 1.0;
-    TTY_CELL.with(|c| c.set(if ok(w) && ok(h) { Some((w, h)) } else { None }));
-}
-
-fn tty_ua_sheet() -> Option<UserAgentStylesheet> {
-    TTY_UA_SHEET.with(|c| c.borrow().clone())
-}
-
 // Blitz hides <noscript> only under `@media (scripting)`, a feature servo's stylo build lacks,
 // so a document whose scripts run needs its own rule or every fallback paints over the page.
 static SCRIPTING_UA_SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
@@ -681,24 +650,8 @@ pub struct DomHandle {
     template_contents: RefCell<crate::dom::tree::TemplateContents>,
     /// Queues the document's resource fetches for the host and receives their results.
     net_provider: Arc<crate::resources::net::KitesurfNetProvider>,
-    /// Backing surfaces for the page's `<canvas>` 2D contexts.
+    /// Backing registry for stripped `<canvas>` 2D hooks.
     canvas2d: RefCell<paint::canvas2d::CanvasRegistry>,
-    // Resources referenced by recorded scenes, kept so the renderer can fetch the ones it lacks
-    // (`getPaintResources`).
-    /// Glyph outline paths by glyph hash.
-    rbi_glyph_cache: RefCell<HashMap<u64, Vec<u8>>>,
-    /// Glyphs whose outlines were already extracted, per font.
-    rbi_glyph_seen: RefCell<crate::paint::scene_record::GlyphSeen>,
-    /// Reverse cmap and advance tables per font, reused across recordings.
-    rbi_font_tables: RefCell<crate::paint::scene_record::FontTableCache>,
-    /// Font data and face index by font hash.
-    rbi_font_bytes: RefCell<HashMap<u64, (peniko::Blob<u8>, u32)>>,
-    /// Encoded images by image hash.
-    rbi_image_cache: RefCell<HashMap<u64, crate::paint::scene_record::ImageInfo>>,
-    /// Last recording that used each image, for evicting stale entries.
-    rbi_image_recency: RefCell<RbiImageRecency>,
-    /// The last scene recorded for the host to copy out of linear memory (`stagedScenePtr`).
-    staged_scene: RefCell<Vec<u8>>,
     /// Shares blitz's single damage summary between screencast and other readers.
     damage_fanout: RefCell<DamageFanout>,
 }
@@ -791,13 +744,6 @@ impl DomHandle {
         };
         let mut doc = parse(config);
         doc.shrink_node_storage();
-        if let Some(sheet) = tty_ua_sheet() {
-            doc.add_user_agent_stylesheet(sheet);
-        }
-        if let Some((cw, ch)) = TTY_CELL.with(|c| c.get()) {
-            let base: &mut BaseDocument = doc.as_mut();
-            base.set_round_grid(cw, ch);
-        }
         let node_handles = NodeHandleMap::seeded(&doc);
         DomHandle {
             doc: Rc::new(RefCell::new(doc)),
@@ -826,13 +772,6 @@ impl DomHandle {
             layout_mode: Cell::new(LayoutMode::Full),
             net_provider,
             canvas2d: RefCell::new(paint::canvas2d::CanvasRegistry::default()),
-            rbi_glyph_cache: RefCell::new(HashMap::new()),
-            rbi_glyph_seen: RefCell::new(Default::default()),
-            rbi_font_tables: RefCell::new(Default::default()),
-            rbi_font_bytes: RefCell::new(HashMap::new()),
-            rbi_image_cache: RefCell::new(HashMap::new()),
-            rbi_image_recency: RefCell::new(RbiImageRecency::default()),
-            staged_scene: RefCell::new(Vec::new()),
             damage_fanout: RefCell::new(DamageFanout::default()),
         }
     }

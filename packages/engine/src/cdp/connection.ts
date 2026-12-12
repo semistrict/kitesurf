@@ -24,7 +24,6 @@ import { pumpBackgroundEvents, teardownOopifStubs } from "./page.ts";
 import { retireStub } from "./page-script-generation.ts";
 import { releaseAllDomHandles } from "./dom-release.ts";
 import { cancelAndRemoveTargetWheelQueues } from "./wheel-queue.ts";
-import { stopSceneStreams } from "./scene-stream.ts";
 import { DynamicWorkerBudget } from "../eval/worker-budget.ts";
 import { DedicatedWorkers } from "./dedicated-workers.ts";
 import { createCookieJar } from "../cookies.ts";
@@ -294,13 +293,11 @@ export class BrowserSession {
       layoutMode: params.layoutMode,
       cdpDebug: params.cdpDebug,
       isolateCapOverrides: params.isolateCapOverrides,
-      ttyKeyboard: false,
       preNavScripts: new Map<string, string>(),
       learnedInsertedScripts: new Map(),
       pendingBindings: new Set<string>(),
       execContextSeq: 3,
       runtimeEnabledSessions: new Set<string>(),
-      rendererManager: null,
       workerBudget,
       dedicatedWorkers: new DedicatedWorkers(workerBudget, (p) => ctx.waitUntil(p)),
       skipSpeculativeRaster: request.headers.get(SKIP_SPECULATIVE_RASTER_HEADER) === "1",
@@ -308,7 +305,6 @@ export class BrowserSession {
       // Deferred-fonts opt-in. See BrowserState.fontDefer.
       fontDefer: options.fontDefer,
       fontProfile: options.fontProfile,
-      rendererSessionId: null,
       engineSessionId: null,
       wsClosing: false,
       attributionHeaders: pickHeaders(request, opts.host?.attributionHeaders),
@@ -425,15 +421,8 @@ export class BrowserSession {
     const connectionId = this.id;
     const ctx = this.#ctx;
     browser.wsClosing = true;
-    // Stop scene streams before retiring their targets and renderer.
-    stopSceneStreams(browser);
     for (const state of browser.screencasts.values()) state.stopped = true;
     browser.screencasts.clear();
-    // Close rather than drop the renderer manager, so a capture still running fails instead of
-    // creating a new manager and loading a renderer after the connection is gone.
-    try {
-      browser.rendererManager?.close("engine WS closed");
-    } catch {}
     unregisterTracker(connectionId);
     this.memAtClose = engineMemoryBreakdown(browser);
     browser.networkEvents.dispose();

@@ -21,7 +21,6 @@ import type {
   WireMeta,
 } from "@kitesurf/jsrpc-types/page-script";
 import type { QueryDomArgs, QueryDomMethod, QueryDomResult } from "@kitesurf/jsrpc-types/query-dom";
-import type { RenderPortStub } from "@kitesurf/jsrpc-types/page-renderer";
 import type { PageScriptStub, UpstreamEventHandler } from "./page-script.ts";
 import { releaseNavigateSource } from "@kitesurf/page-script/source-scan";
 import { noteIsolateKillRequested } from "./isolate-kill-registry.ts";
@@ -29,7 +28,6 @@ import { isIsolateGoneError, notifyIsolateLimit } from "./limit-registry.ts";
 
 export type RpcSessionCallable = Pick<RetainedPageScriptSessionStub, "close"> &
   Pick<RetainedPageScriptSession, "call"> & {
-    makeRenderPort(): Promise<RenderPortStub>;
     [Symbol.dispose]?: () => void;
   };
 
@@ -220,9 +218,6 @@ export class PageScriptRpcSession implements PageScriptStub {
       call.reject(new Error(`PageScript.${call.method}: session ended (${reason})`));
     }
     this.inflight.clear();
-    const port = this.renderPortStub;
-    this.renderPortStub = null;
-    disposeStub(port);
     const session = this.session;
     this.session = null;
     if (!this.closeReady) disposeStub(session);
@@ -293,43 +288,7 @@ export class PageScriptRpcSession implements PageScriptStub {
     });
   }
 
-  private renderPort: Promise<RenderPortStub> | null = null;
-
-  private renderPortStub: RenderPortStub | null = null;
   private retiring = false;
-
-  getRenderPort(): Promise<RenderPortStub> {
-    if (this.dead) {
-      return Promise.reject(
-        new Error(`PageScript session is dead (${this.deadReason ?? "unknown"})`),
-      );
-    }
-    if (!this.renderPort) {
-      const minted = this.sessionReady
-        .then((session) => {
-          if (this.dead) {
-            throw new Error(`PageScript session is dead (${this.deadReason ?? "unknown"})`);
-          }
-          if (typeof session.makeRenderPort !== "function") {
-            throw new Error("PageScript session lacks makeRenderPort");
-          }
-          return session.makeRenderPort();
-        })
-        .then((port) => {
-          if (this.dead) {
-            disposeStub(port);
-            throw new Error(`PageScript session is dead (${this.deadReason ?? "unknown"})`);
-          }
-          this.renderPortStub = port;
-          return port;
-        });
-      minted.catch(() => {
-        if (this.renderPort === minted) this.renderPort = null;
-      });
-      this.renderPort = minted;
-    }
-    return this.renderPort;
-  }
 
   killIsolate(reason = "generation retired", opts: { atOnce?: boolean } = {}): Promise<void> {
     if (this.killing) return this.killing;

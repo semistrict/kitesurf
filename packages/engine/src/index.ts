@@ -54,29 +54,6 @@ const rethrow: ErrorHandler<EngineApp> = (err) => {
   throw err;
 };
 
-const ASSETS_ORIGIN = "https://kitesurf.invalid";
-async function serveRbiAsset(
-  env: Env,
-  assetPath: string,
-  contentType?: string,
-  ifNoneMatch?: string,
-): Promise<Response> {
-  const requestHeaders = new Headers();
-  if (ifNoneMatch !== undefined) requestHeaders.set("If-None-Match", ifNoneMatch);
-  const res = await env.FONT_ASSETS.fetch(
-    new Request(ASSETS_ORIGIN + assetPath, { headers: requestHeaders }),
-  );
-  if (res.status !== 200 && res.status !== 304) {
-    return new Response("not found", { status: 404 });
-  }
-  const headers = new Headers(res.headers);
-  headers.set(
-    "content-type",
-    contentType || res.headers.get("content-type") || "application/octet-stream",
-  );
-  return new Response(res.body, { status: res.status, headers });
-}
-
 const upgrades = new Hono<EngineApp>();
 upgrades.onError(rethrow);
 
@@ -104,10 +81,6 @@ app.notFound(
     (await c.env.host.serveFallback?.(new URL(c.req.url), c.env.env)) ?? c.text("not found", 404),
 );
 
-for (const retired of ["/tui", "/tui/*", "/rbi/ws"]) {
-  app.all(retired, (c) => c.text("not found", 404));
-}
-
 app.use(async (c, next) => {
   const { env, ctx, host } = c.env;
   const rejected = await host.admit?.(c.req.raw, env, ctx);
@@ -121,23 +94,6 @@ app.use(async (c, next) => {
   }
   await next();
 });
-
-app.get("/rbi/scene_host.wasm", (c) =>
-  serveRbiAsset(c.env.env, "/rbi/scene_host.wasm", "application/wasm"),
-);
-app.get("/rbi/scene_host.json", (c) =>
-  serveRbiAsset(c.env.env, "/rbi/scene_host.json", "application/json; charset=utf-8"),
-);
-app.get("/rbi/fonts/*", (c) =>
-  serveRbiAsset(
-    c.env.env,
-    new URL(c.req.url).pathname.slice("/rbi".length),
-    undefined,
-    c.req.header("If-None-Match"),
-  ),
-);
-app.all("/rbi", (c) => c.text("not found", 404));
-app.all("/rbi/*", (c) => c.text("not found", 404));
 
 const inspectorQuery = z.object({
   url: z
