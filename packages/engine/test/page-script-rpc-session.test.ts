@@ -3,7 +3,6 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import { describe, it, expect, vi } from "vitest";
-import type { RenderPortStub } from "@kitesurf/jsrpc-types/page-renderer";
 import type { PageScriptMethod, WireMeta } from "@kitesurf/jsrpc-types/page-script";
 import {
   openPageScriptRpcSession,
@@ -20,15 +19,12 @@ function makeFake(
   opts: {
     onCall?: (method: PageScriptMethod, params: object, meta: WireMeta) => Promise<unknown>;
     onClose?: () => Promise<void>;
-    mintRenderPort?: () => Promise<RenderPortStub>;
   } = {},
 ) {
   const calls: Array<{ method: PageScriptMethod; params: object; meta: WireMeta }> = [];
   let disposed = 0;
   let entrypointDisposed = 0;
   let opened = 0;
-  let portsDisposed = 0;
-  let portsMinted = 0;
   let upstream: ((e: { event: string; params: Record<string, unknown> }) => void) | null = null;
   const session: Omit<RpcSessionCallable, "close"> & Partial<Pick<RpcSessionCallable, "close">> = {
     call: ((method: PageScriptMethod, params: object, meta: WireMeta) => {
@@ -37,21 +33,11 @@ function makeFake(
         ? opts.onCall(method, params, meta)
         : Promise.resolve({ ok: true, method });
     }) as RpcSessionCallable["call"],
-    async makeRenderPort() {
-      portsMinted += 1;
-      return opts.mintRenderPort ? opts.mintRenderPort() : makePort();
-    },
     [Symbol.dispose]() {
       disposed += 1;
     },
   };
   if (opts.onClose) session.close = opts.onClose;
-  const makePort = () =>
-    ({
-      [Symbol.dispose]() {
-        portsDisposed += 1;
-      },
-    }) as RenderPortStub;
   const entrypoint: RpcSessionEntrypoint = {
     async openSession(init) {
       opened += 1;
@@ -65,7 +51,6 @@ function makeFake(
   return {
     entrypoint,
     calls,
-    makePort,
     get disposed() {
       return disposed;
     },
@@ -74,12 +59,6 @@ function makeFake(
     },
     get opened() {
       return opened;
-    },
-    get portsDisposed() {
-      return portsDisposed;
-    },
-    get portsMinted() {
-      return portsMinted;
     },
     fireUpstream(event: string, params: Record<string, unknown>) {
       upstream?.({ event, params });
@@ -198,7 +177,6 @@ describe("PageScriptRpcSession", () => {
     let killed = false;
     const session: RpcSessionCallable = {
       call: (async () => ({})) as RpcSessionCallable["call"],
-      makeRenderPort: async () => ({}) as RenderPortStub,
       close: async () => {
         closed = true;
       },
@@ -591,38 +569,5 @@ describe("PageScriptRpcSession", () => {
     await s.awaitLoad();
     await s.awaitLoad();
     expect(fake.calls.filter((c) => c.method === "awaitLoad")).toHaveLength(1);
-  });
-
-  it("close() disposes the render port it minted, once", async () => {
-    const fake = makeFake();
-    const s = openPageScriptRpcSession(fake.entrypoint);
-    const port = await s.getRenderPort();
-    expect(await s.getRenderPort()).toBe(port);
-    expect(fake.portsMinted).toBe(1);
-    expect(fake.portsDisposed).toBe(0);
-    s.close("generation bump");
-    expect(fake.portsDisposed).toBe(1);
-    s.close("again");
-    expect(fake.portsDisposed).toBe(1);
-    await expect(s.getRenderPort()).rejects.toThrow(/session is dead \(generation bump\)/);
-  });
-
-  it("a render port that lands after close() is disposed, not leaked", async () => {
-    let resolveMint: ((port: RenderPortStub) => void) | null = null;
-    const fake = makeFake({
-      mintRenderPort: () =>
-        new Promise((resolve) => {
-          resolveMint = resolve;
-        }),
-    });
-    const s = openPageScriptRpcSession(fake.entrypoint);
-    const minted = s.getRenderPort();
-    const expectation = expect(minted).rejects.toThrow(/session is dead \(generation bump\)/);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(resolveMint).not.toBeNull();
-    s.close("generation bump");
-    resolveMint!(fake.makePort());
-    await expectation;
-    expect(fake.portsDisposed).toBe(1);
   });
 });
