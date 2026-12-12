@@ -777,7 +777,7 @@ mod tests {
 
         let dom = DomHandle::new(html, "https://example.com/");
         dom.set_viewport(800, 600);
-        let packet = dom.render_bvs_frame(1, 0, 1.0, &[], &[]);
+        let packet = dom.render_bvs_frame(0, 0, 1.0, 1, 0, 0, 0, 0, 0, &[], &[]);
         assert!(packet.len() > 40, "expected non-empty BVS frame packet");
 
         let dl_id = u64::from_le_bytes(packet[0..8].try_into().unwrap());

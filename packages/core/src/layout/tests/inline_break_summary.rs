@@ -5,11 +5,65 @@
 //! Differential tests: lines broken from a `parley::BreakSummary` must match the lines parley
 //! breaks from the shaped layout at the same width and indent.
 
-use super::inline_eviction::{page, setup_with};
 use crate::DomHandle;
 use blitz_dom::BaseDocument;
 use blitz_dom::node::TextBrush;
 use parley::{BreakReason, BreakSummary, IndentOptions, Layout, SummaryLines};
+
+fn page(paragraphs: usize) -> String {
+    let mut body = String::new();
+    for i in 0..paragraphs {
+        let words = "lorem ipsum dolor sit amet consectetur adipiscing elit ".repeat(3 + i % 5);
+        let p = match i % 8 {
+            0 => format!("<p id=p{i}>{words}<em>em {i}</em> <code>code</code> {words}</p>"),
+            1 => format!(
+                "<p id=p{i} class=indent>{words}<span class=ib></span> after the box \
+                 <span id=s{i}>target span {i}</span> {words}</p>"
+            ),
+            2 => format!("<p id=p{i} class=clamp>{words}{words}{words}</p>"),
+            3 => format!("<p id=p{i} dir=rtl>{words} <b>bold</b> {words}</p>"),
+            4 => format!("<ul><li id=p{i} class=inside>{words}</li></ul>"),
+            5 => format!("<pre id=p{i}>tab\there\tand\there<br>{words}</pre>"),
+            6 => format!("<p id=p{i} class=right>{words}<sup>sup</sup> {words}</p>"),
+            _ => format!("<p id=p{i} class=indent>{words}</p>"),
+        };
+        body.push_str(&p);
+    }
+    format!(
+        r#"<!DOCTYPE html><html><head><style>
+  body {{ margin: 8px; width: 600px; font: 16px/1.25 serif; }}
+  .indent {{ text-indent: 7%; text-align: justify; }}
+  .ib {{ display: inline-block; width: 37px; height: 23px; vertical-align: middle; }}
+  .clamp {{ display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+            overflow: hidden; }}
+  .inside {{ list-style-position: inside; }}
+  .right {{ text-align: right; text-align-last: center; }}
+  .float {{ float: left; width: 120px; height: 60px; }}
+</style></head><body>
+<div class=float></div><p id=floated>{}</p>
+<div style="display: flex"><p id=flexed class=indent>{measured}</p></div>
+<p id=fit style="display: inline-block; width: fit-content">{measured}</p>
+<table><tr><td id=cell class=indent>{measured}<span style="white-space: pre">a   b</span></td>
+<td>other cell</td></tr></table>
+<div style="position: relative"><p id=abs style="position: absolute; width: fit-content">
+{measured}</p></div>
+{body}
+</body></html>"#,
+        "wrapped beside the float ".repeat(12),
+        measured = "measured then laid out ".repeat(9),
+    )
+}
+
+fn setup_with(html: &str, eviction: Option<f32>) -> DomHandle {
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.doc
+        .borrow_mut()
+        .as_mut()
+        .set_inline_layout_eviction(eviction);
+    dom.resolve_layout();
+    dom
+}
 
 const WIDTHS: [f32; 22] = [
     0.0, 0.5, 1.0, 3.0, 7.5, 12.0, 19.25, 31.0, 47.5, 64.0, 80.3, 100.0, 133.7, 171.0, 222.2,
