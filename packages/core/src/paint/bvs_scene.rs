@@ -56,6 +56,9 @@ pub struct BvsScene {
     op_count: u32,
     /// Number of `Restore` ops required for each open `push_*layer` call.
     layer_restore_counts: Vec<u8>,
+    /// Tracks whether each open layer is a mask-definition layer (skipped during paint).
+    layer_is_mask: Vec<bool>,
+    mask_depth: u32,
     fonts: HashMap<u64, BvsRecordedFont>,
     images: HashMap<u64, BvsRecordedImage>,
     glyph_scratch: Vec<AnyGlyph>,
@@ -69,6 +72,8 @@ impl BvsScene {
             ops: BvsWriter::new(32 * 1024),
             op_count: 0,
             layer_restore_counts: Vec::with_capacity(16),
+            layer_is_mask: Vec::with_capacity(16),
+            mask_depth: 0,
             fonts: HashMap::new(),
             images: HashMap::new(),
             glyph_scratch: Vec::new(),
@@ -124,28 +129,62 @@ impl BvsScene {
         }
     }
 
-    fn emit_clip_shape(&mut self, shape: &impl Shape, even_odd: bool, difference: bool) {
-        if let Some(r) = shape.as_rect() {
-            self.ops.u8(OP_CLIP_RECT);
-            self.ops.rect(kurbo_rect_to_bvs(r));
-            self.ops.u8(1u8 | (u8::from(difference) << 1));
-            self.op_count += 1;
-            return;
-        }
-        if let Some(rr) = shape.as_rounded_rect() {
-            if let Some((rx, ry)) = uniform_radii(rr.radii()) {
-                self.ops.u8(OP_CLIP_RRECT);
-                self.ops.rect(kurbo_rect_to_bvs(rr.rect()));
-                self.ops.f32(rx);
-                self.ops.f32(ry);
+    /// Emit a clip shape transformed into world space WITHOUT mutating the canvas CTM.
+    /// In `anyrender::PaintScene`, `push_layer`/`push_clip_layer` transforms position the clip
+    /// geometry only — every child draw carries its own world transform.
+    fn emit_clip_shape_transformed(
+        &mut self,
+        shape: &impl Shape,
+        transform: Affine,
+        even_odd: bool,
+        difference: bool,
+    ) -> Option<BvsRect> {
+        let c = transform.as_coeffs();
+        // Fast-path for pure translation / positive axis-aligned scaling (the 99% case:
+        // overflow:hidden boxes, border-radius clips, scroll containers).
+        let axis_aligned = c[1].abs() < 1e-6 && c[2].abs() < 1e-6 && c[0] > 0.0 && c[3] > 0.0;
+        if axis_aligned {
+            if let Some(r) = shape.as_rect() {
+                if r.width() <= 0.0 || r.height() <= 0.0 {
+                    return None;
+                }
+                let wr = BvsRect::new(
+                    (r.x0 * c[0] + c[4]) as f32,
+                    (r.y0 * c[3] + c[5]) as f32,
+                    (r.x1 * c[0] + c[4]) as f32,
+                    (r.y1 * c[3] + c[5]) as f32,
+                );
+                self.ops.u8(OP_CLIP_RECT);
+                self.ops.rect(wr);
                 self.ops.u8(1u8 | (u8::from(difference) << 1));
                 self.op_count += 1;
-                return;
+                return Some(wr);
+            }
+            if let Some(rr) = shape.as_rounded_rect() {
+                let r = rr.rect();
+                if r.width() <= 0.0 || r.height() <= 0.0 {
+                    return None;
+                }
+                if let Some((rx, ry)) = uniform_radii(rr.radii()) {
+                    let wr = BvsRect::new(
+                        (r.x0 * c[0] + c[4]) as f32,
+                        (r.y0 * c[3] + c[5]) as f32,
+                        (r.x1 * c[0] + c[4]) as f32,
+                        (r.y1 * c[3] + c[5]) as f32,
+                    );
+                    self.ops.u8(OP_CLIP_RRECT);
+                    self.ops.rect(wr);
+                    self.ops.f32(rx * c[0] as f32);
+                    self.ops.f32(ry * c[3] as f32);
+                    self.ops.u8(1u8 | (u8::from(difference) << 1));
+                    self.op_count += 1;
+                    return Some(wr);
+                }
             }
         }
-        let (verbs, points) = shape_to_bvs_path(shape);
+        let (verbs, points, bounds) = shape_to_bvs_path_transformed(shape, transform);
         if verbs.is_empty() {
-            return;
+            return None;
         }
         self.ops.u8(OP_CLIP_PATH);
         self.ops.u32(verbs.len() as u32);
@@ -160,6 +199,7 @@ impl BvsScene {
             1u8 | (u8::from(difference) << 1) | (u8::from(even_odd) << 2),
         );
         self.op_count += 1;
+        bounds
     }
 
     fn emit_draw_shape(&mut self, shape: &impl Shape, even_odd: bool, paint: &BvsPaint<'_>) {
@@ -449,6 +489,8 @@ impl anyrender::PaintScene for BvsScene {
         self.ops.buf.clear();
         self.op_count = 0;
         self.layer_restore_counts.clear();
+        self.layer_is_mask.clear();
+        self.mask_depth = 0;
     }
 
     fn push_layer(
@@ -461,28 +503,23 @@ impl anyrender::PaintScene for BvsScene {
         filter: Option<Arc<anyrender::Filter>>,
         _backdrop_filter: Option<Arc<anyrender::Filter>>,
     ) {
+        if self.mask_depth > 0 {
+            self.layer_restore_counts.push(0);
+            self.layer_is_mask.push(false);
+            return;
+        }
         let bm = blend_mode_to_bvs(blend.into());
         let alpha_u8 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         let blur_sigma = filter.as_deref().and_then(extract_gaussian_blur).unwrap_or(0.0);
 
         self.emit_save();
-        let m = affine_to_bvs(transform);
-        let has_xform = !is_identity(m);
-        if has_xform {
-            self.ops.u8(OP_CONCAT_MATRIX);
-            self.ops.matrix(m);
-            self.op_count += 1;
-        }
-        self.emit_clip_shape(clip, matches!(fill, PenikoFill::EvenOdd), false);
+        let clip_bounds =
+            self.emit_clip_shape_transformed(clip, transform, matches!(fill, PenikoFill::EvenOdd), false);
 
         let needs_layer = alpha_u8 < 255 || bm != BvsBlendMode::SrcOver || blur_sigma > 0.0;
         if needs_layer {
-            let bounds = {
-                let bb = clip.bounding_box();
-                (bb.width() > 0.0 && bb.height() > 0.0).then(|| kurbo_rect_to_bvs(bb))
-            };
             self.ops.u8(OP_SAVE_LAYER);
-            self.ops.opt_rect(bounds);
+            self.ops.opt_rect(clip_bounds);
             self.ops.u8(alpha_u8);
             self.ops.u8(bm as u8);
             self.ops.f32(blur_sigma);
@@ -491,30 +528,39 @@ impl anyrender::PaintScene for BvsScene {
         } else {
             self.layer_restore_counts.push(1);
         }
+        self.layer_is_mask.push(false);
     }
 
     fn push_clip_layer(&mut self, fill: PenikoFill, transform: Affine, clip: &impl Shape) {
+        if self.mask_depth > 0 {
+            self.layer_restore_counts.push(0);
+            self.layer_is_mask.push(false);
+            return;
+        }
         self.emit_save();
-        self.emit_concat_if_needed(transform);
-        self.emit_clip_shape(clip, matches!(fill, PenikoFill::EvenOdd), false);
+        self.emit_clip_shape_transformed(clip, transform, matches!(fill, PenikoFill::EvenOdd), false);
         self.layer_restore_counts.push(1);
+        self.layer_is_mask.push(false);
     }
 
     fn push_mask_layer(
         &mut self,
-        fill: PenikoFill,
+        _fill: PenikoFill,
         _mode: MaskMode,
-        transform: Affine,
-        clip: &impl Shape,
+        _transform: Affine,
+        _clip: &impl Shape,
     ) {
-        self.emit_save();
-        self.emit_concat_if_needed(transform);
-        self.emit_clip_shape(clip, matches!(fill, PenikoFill::EvenOdd), false);
-        self.layer_restore_counts.push(1);
+        // Mask-definition geometry is skipped so it never paints solid black over page content.
+        self.layer_restore_counts.push(0);
+        self.layer_is_mask.push(true);
+        self.mask_depth += 1;
     }
 
     fn pop_layer(&mut self) {
-        let count = self.layer_restore_counts.pop().unwrap_or(1);
+        if self.layer_is_mask.pop() == Some(true) {
+            self.mask_depth = self.mask_depth.saturating_sub(1);
+        }
+        let count = self.layer_restore_counts.pop().unwrap_or(0);
         for _ in 0..count {
             self.emit_restore();
         }
@@ -529,6 +575,9 @@ impl anyrender::PaintScene for BvsScene {
         shape: &impl Shape,
         anti_aliasing: AntiAliasing,
     ) {
+        if self.mask_depth > 0 {
+            return;
+        }
         let paint_ref: PaintRef<'p> = brush.into();
         if let Paint::Pattern(pattern) = paint_ref {
             let cull_rect = self.cull_rect();
@@ -583,6 +632,9 @@ impl anyrender::PaintScene for BvsScene {
         shape: &impl Shape,
         anti_aliasing: AntiAliasing,
     ) {
+        if self.mask_depth > 0 {
+            return;
+        }
         let paint_ref: PaintRef<'p> = brush.into();
         if let Paint::Pattern(pattern) = paint_ref {
             let cull_rect = self.cull_rect();
@@ -693,6 +745,9 @@ impl anyrender::PaintScene for BvsScene {
         glyphs: impl Iterator<Item = AnyGlyph> + Clone,
         _anti_aliasing: AntiAliasing,
     ) {
+        if self.mask_depth > 0 {
+            return;
+        }
         let paint_ref: PaintRef<'p> = brush.into();
         if let Paint::Pattern(pattern) = paint_ref {
             let cull_rect = self.cull_rect();
@@ -793,6 +848,9 @@ impl anyrender::PaintScene for BvsScene {
         color: Color,
         kind: BoxShadowKind,
     ) {
+        if self.mask_depth > 0 {
+            return;
+        }
         let argb = rgba8_to_argb_alpha(color.to_rgba8(), 1.0);
         if (argb >> 24) == 0 {
             return;
@@ -984,6 +1042,58 @@ fn shape_to_bvs_path(shape: &impl Shape) -> (Vec<BvsPathVerb>, Vec<f32>) {
         }
     }
     (verbs, points)
+}
+
+fn shape_to_bvs_path_transformed(
+    shape: &impl Shape,
+    transform: Affine,
+) -> (Vec<BvsPathVerb>, Vec<f32>, Option<BvsRect>) {
+    let mut verbs = Vec::new();
+    let mut points = Vec::new();
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut push_pt = |p: kurbo::Point, pts: &mut Vec<f32>| {
+        let tp = transform * p;
+        let x = tp.x as f32;
+        let y = tp.y as f32;
+        if x < min_x { min_x = x; }
+        if y < min_y { min_y = y; }
+        if x > max_x { max_x = x; }
+        if y > max_y { max_y = y; }
+        pts.push(x);
+        pts.push(y);
+    };
+    for el in shape.path_elements(0.25) {
+        match el {
+            PathEl::MoveTo(p) => {
+                verbs.push(BvsPathVerb::Move);
+                push_pt(p, &mut points);
+            }
+            PathEl::LineTo(p) => {
+                verbs.push(BvsPathVerb::Line);
+                push_pt(p, &mut points);
+            }
+            PathEl::QuadTo(c, p) => {
+                verbs.push(BvsPathVerb::Quad);
+                push_pt(c, &mut points);
+                push_pt(p, &mut points);
+            }
+            PathEl::CurveTo(c1, c2, p) => {
+                verbs.push(BvsPathVerb::Cubic);
+                push_pt(c1, &mut points);
+                push_pt(c2, &mut points);
+                push_pt(p, &mut points);
+            }
+            PathEl::ClosePath => {
+                verbs.push(BvsPathVerb::Close);
+            }
+        }
+    }
+    let bounds = (min_x.is_finite() && max_x > min_x && max_y > min_y)
+        .then(|| BvsRect::new(min_x, min_y, max_x, max_y));
+    (verbs, points, bounds)
 }
 
 fn rgba8_to_argb_alpha(c: Rgba8, alpha_mul: f32) -> u32 {
