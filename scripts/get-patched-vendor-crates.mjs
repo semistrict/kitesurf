@@ -34,6 +34,7 @@ const CRATES = [
   { name: "taffy", version: "0.16.0" },
   { name: "stylo_taffy", version: "0.3.0-beta.5" },
   { name: "stylo", version: "0.24.0" },
+  { name: "string_cache", version: "0.11.0" },
   { name: "selectors", version: "0.43.0" },
   { name: "boa_ast", version: "0.22.0" },
   { name: "boa_interner", version: "0.22.0" },
@@ -159,8 +160,18 @@ function materialiseInto(destDir, registrySrc, name, version, patchFiles) {
   git(["commit", "-q", "-m", `pristine ${name}-${version} (crates.io registry source)`], destDir);
   git(["tag", "vendor-base"], destDir);
 
-  if (patchFiles.length > 0) {
-    git(["am", "--whitespace=nowarn", ...patchFiles], destDir, { inherit: true });
+  for (const patchFile of patchFiles) {
+    // Match Bazel's rctx.patch(strip = 1): allow up to 2 lines of context fuzz.
+    try {
+      git(["apply", "--whitespace=nowarn", "-C1", patchFile], destDir);
+    } catch {
+      execFileSync("patch", ["-p1", "--batch", "--no-backup-if-mismatch", "-i", patchFile], {
+        cwd: destDir,
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+    }
+    git(["add", "-A"], destDir);
+    git(["commit", "-q", "--allow-empty", "-m", basename(patchFile)], destDir);
   }
 }
 
