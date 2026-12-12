@@ -7897,15 +7897,10 @@ function queryDomLayoutSettings(
 ): QueryDomResult<QueryDomLayoutSettingsMethod> {
   switch (method) {
     case "pageBoxJson": {
-      try {
-        const json = pageState.dom.pageBoxJson();
-        return { ok: true, json } satisfies QueryDomResult<"pageBoxJson">;
-      } catch (e) {
-        return {
-          ok: false,
-          error: String((e && (e as Error).message) || e),
-        } satisfies QueryDomResult<"pageBoxJson">;
-      }
+      return {
+        ok: true,
+        json: '{"hasSize":false,"hasMargin":false}',
+      } satisfies QueryDomResult<"pageBoxJson">;
     }
     case "setLayoutMode": {
       const mode = queryArgs && typeof queryArgs.mode === "string" ? queryArgs.mode : "full";

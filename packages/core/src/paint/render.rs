@@ -561,6 +561,51 @@ impl DomHandle {
         encode_cursor_regions(scroll_x, scroll_y, &regions)
     }
 
+    #[wasm_bindgen(js_name = "setMediaType")]
+    pub fn set_media_type(&self, media: &str) {
+        use ::style::media_queries::MediaType;
+        let mt = match media {
+            "print" => MediaType::print(),
+            "" | "screen" => MediaType::screen(),
+            _ => return,
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        if doc.media_type() == &mt {
+            return;
+        }
+        doc.set_media_type(mt);
+        self.layout_dirty.set(true);
+    }
+
+    #[wasm_bindgen(js_name = "setColorScheme")]
+    pub fn set_color_scheme(&self, dark: bool) {
+        use blitz_traits::shell::{ColorScheme, Viewport};
+        let scheme = if dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let current = doc.viewport();
+        if current.color_scheme == scheme {
+            return;
+        }
+        let next = Viewport::new(
+            current.window_size.0,
+            current.window_size.1,
+            current.hidpi_scale,
+            scheme,
+        );
+        doc.set_viewport(next);
+        self.layout_dirty.set(true);
+    }
+
     #[wasm_bindgen(js_name = "setIframeImage")]
     pub fn set_iframe_image(&self, node_id: u32, width: u32, height: u32, rgba: &[u8]) -> i32 {
         const MAX_IFRAME_DIM: u32 = 4096;
