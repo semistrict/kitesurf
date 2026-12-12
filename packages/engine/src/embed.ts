@@ -4,16 +4,15 @@
 
 // Stable surface for Workers that wrap the engine; anything not exported here is internal.
 
-export {
-  KitesurfEngine,
-  SandboxOutbound,
-  PageScriptTail,
-  // Wrapping Workers must re-export `PageIsolateHost` under this name so
-  // `ctx.exports.PageIsolateHost` hosts dynamic isolates in their own loopback IoContext.
-  PageIsolateHost,
-  DeniedOutbound,
-  SpanSink,
-} from "./index.ts";
+// Re-export the loopback entrypoints directly from ./eval/* so embedders don't pull in
+// Kitesurf's standalone Hono HTTP server (./index.ts).
+export { SandboxOutbound } from "./eval/outbound.ts";
+export { PageScriptTail } from "./eval/page-script-tail.ts";
+// Wrapping Workers must re-export `PageIsolateHost` under this name so
+// `ctx.exports.PageIsolateHost` hosts dynamic isolates in their own loopback IoContext.
+export { PageIsolateHost } from "./eval/page-isolate-host.ts";
+export { DeniedOutbound } from "./eval/denied-outbound.ts";
+export { SpanSink } from "./eval/span-sink.ts";
 export { DEFAULT_ENGINE_HOST } from "./host.ts";
 export type { EngineHost, ConnectionOptions } from "./host.ts";
 export type { FontProfile } from "./cdp/font-profile.ts";
